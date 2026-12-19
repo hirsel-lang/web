@@ -1,0 +1,30 @@
+pkg_v1.Package(
+    name: "hirsel.ai/web",
+    version: "1.0.0",
+    min_hirsel: "0.5.0",
+    description: Some(
+        "Pure-Hirsel web primitives: RFC 6265/6265bis cookies, WHATWG Server-Sent Events, Fetch CORS policy evaluation, and RFC 9110/9111 ETag and Cache-Control.",
+    ),
+    topics: Some(["web", "http", "cookie", "sse", "cors"]),
+    charge: ChargeV1,
+    sources: [
+        ("cookie.hirsel", "cookie"),
+        ("sse.hirsel", "sse"),
+        ("cors.hirsel", "cors"),
+        ("etag.hirsel", "etag"),
+        ("cache_control.hirsel", "cache_control"),
+    ],
+    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+    tests: Some(Tests(
+        sources: [
+            ("laws/cookie_laws.hirsel", "cookie_laws"),
+            ("laws/sse_laws.hirsel", "sse_laws"),
+            ("laws/cors_laws.hirsel", "cors_laws"),
+            ("laws/etag_laws.hirsel", "etag_laws"),
+            ("laws/cache_control_laws.hirsel", "cache_control_laws"),
+        ],
+        root_limit: Some(268435456),
+        grants: [],
+        runs: [],
+    )),
+)

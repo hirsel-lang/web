@@ -1,0 +1,178 @@
+// RFC 9110 §8.8.3 & §13.1 ETag and precondition laws.
+// Incorporates conditional matching cases from RFC 9110 and Go net/http fs_test.go (BSD-3-Clause).
+
+@test
+pub fn etag_parse_format_and_validation() -> Result[(), String] {
+    let strong = etag.parse(b"\"abc-123\"") ?=> |_| string.from("strong parse failed")
+    if strong.weak || strong.tag != b"abc-123" {
+        return Error("strong ETag fields mismatch")
+    }
+    if (etag.format(strong) ?=> |_| string.from("strong format failed")) != "\"abc-123\"" {
+        return Error("strong ETag format mismatch")
+    }
+
+    let weak = etag.parse(b"  W/\"xyz\" \t ") ?=> |_| string.from("weak parse failed")
+    if !weak.weak || weak.tag != b"xyz" {
+        return Error("weak ETag fields mismatch")
+    }
+    if (etag.format(weak) ?=> |_| string.from("weak format failed")) != "W/\"xyz\"" {
+        return Error("weak ETag format mismatch")
+    }
+
+    // Empty opaque tags are valid per RFC 9110 §8.8.3.
+    let empty_s = etag.parse(b"\"\"") ?=> |_| string.from("empty strong failed")
+    let empty_w = etag.parse(b"W/\"\"") ?=> |_| string.from("empty weak failed")
+    if empty_s.weak || list.len(empty_s.tag) != 0 || !empty_w.weak || list.len(empty_w.tag) != 0 {
+        return Error("empty ETag mismatch")
+    }
+
+    // obs-text (%x80-FF) is valid in etagc.
+    let obs_wire: Bytes = [b'"', b'a', 0x80, 0xff, b'"']
+    let obs = etag.parse(obs_wire) ?=> |_| string.from("obs-text ETag failed")
+    if etag.format_bytes(obs) != obs_wire {
+        return Error("obs-text ETag round-trip mismatch")
+    }
+
+    // Malformed ETags must be rejected (including lowercase w/, spaces, CTLs, unquoted, trailing).
+    let bad: Inline[
+        String,
+        10,
+    ] = [
+        "",
+        "   ",
+        "abc",
+        "w/\"abc\"",
+        "W/abc",
+        "\"unclosed",
+        "\"has space\"",
+        "\"has\"quote\"",
+        "\"abc\" trailing",
+        "\"ctrl\nchar\"",
+    ]
+    for raw in bad {
+        match etag.parse(string.as_bytes(raw)) {
+            Error(Invalid(_)) => {},
+            _ => return Error("malformed ETag must fail to parse"),
+        }
+    }
+
+    // Constructors validate etagc.
+    match etag.strong("bad space") {
+        Error(Invalid(3)) => {},
+        _ => return Error("etag.strong must reject space"),
+    }
+    match etag.weak("bad\"quote") {
+        Error(Invalid(3)) => {},
+        _ => return Error("etag.weak must reject quote"),
+    }
+    Ok(())
+}
+
+@test
+pub fn etag_strong_and_weak_comparison_table() -> Result[(), String] {
+    // RFC 9110 §8.8.3.2 comparison table.
+    let s1 = etag.strong("1") ?=> |_| string.from("s1")
+    let s2 = etag.strong("2") ?=> |_| string.from("s2")
+    let w1 = etag.weak("1") ?=> |_| string.from("w1")
+    let w2 = etag.weak("2") ?=> |_| string.from("w2")
+
+    // W/"1" vs W/"1": strong=false, weak=true
+    if etag.strong_eq(w1, w1) || !etag.weak_eq(w1, w1) {
+        return Error("W/1 vs W/1 comparison mismatch")
+    }
+    // W/"1" vs W/"2": strong=false, weak=false
+    if etag.strong_eq(w1, w2) || etag.weak_eq(w1, w2) {
+        return Error("W/1 vs W/2 comparison mismatch")
+    }
+    // W/"1" vs "1": strong=false, weak=true
+    if etag.strong_eq(w1, s1) || !etag.weak_eq(w1, s1) {
+        return Error("W/1 vs 1 comparison mismatch")
+    }
+    // "1" vs "1": strong=true, weak=true
+    if !etag.strong_eq(s1, s1) || !etag.weak_eq(s1, s1) {
+        return Error("1 vs 1 comparison mismatch")
+    }
+    // "1" vs "2": strong=false, weak=false
+    if etag.strong_eq(s1, s2) || etag.weak_eq(s1, s2) {
+        return Error("1 vs 2 comparison mismatch")
+    }
+    Ok(())
+}
+
+@test
+pub fn etag_if_match_and_if_none_match() -> Result[(), String] {
+    let strong_a = etag.strong("A") ?=> |_| string.from("strong A")
+    let weak_a = etag.weak("A") ?=> |_| string.from("weak A")
+    let strong_foo = etag.strong("foo") ?=> |_| string.from("strong foo")
+    let weak_foo = etag.weak("foo") ?=> |_| string.from("weak foo")
+
+    // If-Match uses STRONG comparison (RFC 9110 §13.1.1).
+    let im1 = etag.evaluate_if_match(b"\"Z\", \"A\"", Some(clone(strong_a)), 16)
+        ?=> |_| string.from("if-match list")
+    if im1 != Proceed {
+        return Error("If-Match matching strong tag must Proceed")
+    }
+    let im2 = etag.evaluate_if_match(b"W/\"A\"", Some(clone(strong_a)), 16)
+        ?=> |_| string.from("if-match weak header")
+    if im2 != PreconditionFailed {
+        return Error("If-Match must fail on weak header tag")
+    }
+    let im3 = etag.evaluate_if_match(b"\"A\"", Some(clone(weak_a)), 16)
+        ?=> |_| string.from("if-match weak current")
+    if im3 != PreconditionFailed {
+        return Error("If-Match must fail on weak current tag")
+    }
+    let im_star_some = etag.evaluate_if_match(b"*", Some(clone(weak_a)), 16)
+        ?=> |_| string.from("if-match star some")
+    if im_star_some != Proceed {
+        return Error("If-Match: * with existing representation must Proceed")
+    }
+    let im_star_none = etag.evaluate_if_match(b"*", None, 16)
+        ?=> |_| string.from("if-match star none")
+    if im_star_none != PreconditionFailed {
+        return Error("If-Match: * with no representation must return PreconditionFailed")
+    }
+
+    // If-None-Match uses WEAK comparison (RFC 9110 §13.1.2 & Go fs_test.go).
+    let inm1 = etag.evaluate_if_none_match(b"\"foo\"", Some(clone(strong_foo)), true, 16)
+        ?=> |_| string.from("inm exact")
+    if inm1 != NotModified {
+        return Error("If-None-Match matching GET must return NotModified")
+    }
+    let inm2 = etag.evaluate_if_none_match(b"\"baz\", W/\"foo\"", Some(clone(weak_foo)), true, 16)
+        ?=> |_| string.from("inm weak list")
+    if inm2 != NotModified {
+        return Error("If-None-Match weak match must return NotModified")
+    }
+    let inm3 = etag.evaluate_if_none_match(b"\"Foo\"", Some(clone(strong_foo)), true, 16)
+        ?=> |_| string.from("inm case mismatch")
+    if inm3 != Proceed {
+        return Error("If-None-Match is case-sensitive and must Proceed on Foo vs foo")
+    }
+    // Unsafe method (PUT) with If-None-Match: * fails with 412 if exists, Proceeds if absent.
+    let inm_put_exists = etag.evaluate_if_none_match(b"*", Some(clone(strong_foo)), false, 16)
+        ?=> |_| string.from("inm put exists")
+    if inm_put_exists != PreconditionFailed {
+        return Error("PUT If-None-Match: * on existing resource must return PreconditionFailed")
+    }
+    let inm_put_new = etag.evaluate_if_none_match(b"*", None, false, 16)
+        ?=> |_| string.from("inm put new")
+    if inm_put_new != Proceed {
+        return Error("PUT If-None-Match: * on missing resource must Proceed")
+    }
+
+    // Malformed lists and max_tags bound.
+    match etag.parse_list(b",", 16) {
+        Error(Invalid(_)) => {},
+        _ => return Error("bare comma list must be rejected"),
+    }
+    match etag.parse_list(b"*, \"a\"", 16) {
+        Error(Invalid(_)) => {},
+        _ => return Error("wildcard mixed with tag must be rejected"),
+    }
+    match etag.parse_list(b"\"a\", \"b\", \"c\"", 2) {
+        Error(TooMany) => {},
+        _ => return Error("exceeding max_tags must fail with TooMany"),
+    }
+    Ok(())
+}

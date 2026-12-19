@@ -1,0 +1,547 @@
+// RFC 6265 / 6265bis cookie laws and conformance vectors.
+// Incorporates test cases adapted from Hirsel std, rwf2/cookie-rs (MIT/Apache-2.0),
+// and Go net/http (BSD-3-Clause).
+
+fn piece(data: Bytes, s: cookie.Span) -> View[Bytes] in data {
+    list.slice(data, s.start, s.end)
+}
+
+@test
+pub fn cookie_pairs_round_trip() -> Result[(), String] {
+    let mut out: Bytes = list.new()
+    let mut w = cookie.cookie_writer()
+    let _ = cookie.write_cookie_pair(mut w, mut out, b"SID", b"31d4d96e407aad42")
+        ?=> |_| string.from("write pair 1 failed")
+    let _ = cookie.write_cookie_pair(mut w, mut out, b"lang", b"en-US")
+        ?=> |_| string.from("write pair 2 failed")
+    if out != string.as_bytes("SID=31d4d96e407aad42; lang=en-US") {
+        return Error("serialized Cookie header mismatch")
+    }
+    let mut pairs: List[cookie.Pair] = list.new()
+    let _ = cookie.parse_cookie(mut pairs, out, 2) ?=> |_| string.from("parse_cookie failed")
+    if list.len(pairs) != 2
+        || piece(out, pairs[0].name) != b"SID"
+        || piece(out, pairs[0].value) != b"31d4d96e407aad42"
+        || piece(out, pairs[1].name) != b"lang"
+        || piece(out, pairs[1].value) != b"en-US" {
+        return Error("parsed Cookie pairs mismatch")
+    }
+    // Pair cap refuses a third pair without mutating existing output.
+    match cookie.parse_cookie(mut pairs, b"a=1; b=2; c=3", 2) {
+        Error(TooMany) => {},
+        _ => return Error("expected TooMany for 3 pairs with cap 2"),
+    }
+    if list.len(pairs) != 2 || piece(out, pairs[0].name) != b"SID" {
+        return Error("failed parse_cookie mutated output")
+    }
+    Ok(())
+}
+
+@test
+pub fn set_cookie_attributes_round_trip() -> Result[(), String] {
+    let wire = string.as_bytes(
+        "SID=31d4d96e407aad42; Expires=Fri, 31 Dec 1999 23:59:59 GMT; Max-Age=120; Domain=example.com; Path=/app; Secure; HttpOnly; SameSite=Lax; Partitioned",
+    )
+    let c = cookie.parse_set_cookie(wire) ?=> |_| string.from("parse_set_cookie failed")
+    if piece(wire, c.name) != b"SID"
+        || piece(wire, c.value) != b"31d4d96e407aad42"
+        || c.expires != Some(option.unwrap(std.time.from_unix(946684799, 0)))
+        || c.max_age != Some(120)
+        || piece(wire, option.unwrap(c.domain)) != b"example.com"
+        || piece(wire, option.unwrap(c.path)) != b"/app"
+        || !c.secure
+        || !c.http_only
+        || c.same_site != Some(Lax)
+        || !c.partitioned {
+        return Error("parsed Set-Cookie attributes mismatch")
+    }
+    let mut out: Bytes = list.new()
+    let _ = cookie.write_set_cookie(
+        mut out,
+        b"SID",
+        b"31d4d96e407aad42",
+        Some(b"example.com"),
+        Some(b"/app"),
+        Some(option.unwrap(std.time.from_unix(946684799, 0))),
+        Some(120),
+        true,
+        true,
+        Some(Lax),
+        true,
+    )
+        ?=> |_| string.from("write_set_cookie failed")
+    if out != wire {
+        return Error("serialized Set-Cookie mismatch")
+    }
+    Ok(())
+}
+
+@test
+pub fn set_cookie_max_age_and_dates() -> Result[(), String] {
+    // Serializer rejects negative Max-Age, allows 0 for logout/deletion.
+    let mut out: Bytes = list.new()
+    match cookie.write_set_cookie(
+        mut out,
+        b"a",
+        b"1",
+        None,
+        None,
+        None,
+        Some(-1),
+        false,
+        false,
+        None,
+        false,
+    ) {
+        Error(Invalid(0)) => {},
+        _ => return Error("negative Max-Age must be rejected on write"),
+    }
+    let _ = cookie.write_set_cookie(
+        mut out,
+        b"SID",
+        b"",
+        None,
+        Some(b"/"),
+        None,
+        Some(0),
+        true,
+        true,
+        Some(Lax),
+        false,
+    )
+        ?=> |_| string.from("Max-Age=0 write failed")
+    if out != string.as_bytes("SID=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Lax") {
+        return Error("Max-Age=0 wire format mismatch")
+    }
+
+    // RFC 6265 §5.1.1 legacy date formats and abbreviated years (from cookie-rs).
+    let year_cases: Inline[
+        (String, i64),
+        7,
+    ] = [
+        ("foo=bar; expires=Thu, 10-Sep-20 20:00:00 GMT", 1599768000),
+        ("foo=bar; expires=Thu, 10-Sep-68 20:00:00 GMT", 3114532800),
+        ("foo=bar; expires=Thu, 10-Sep-69 20:00:00 GMT", 3146068800),
+        ("foo=bar; expires=Thu, 10-Sep-99 20:00:00 GMT", 936993600),
+        ("foo=bar; expires=Thu, 10-Sep-2069 20:00:00 GMT", 3146068800),
+        ("foo=bar; expires=Thu, 10-Sep-00 20:00:00 GMT", 968616000),
+        ("foo=bar; expires=Thu, 10-Sep-70 20:00:00 GMT", 21844800),
+    ]
+    for (raw, ts) in year_cases {
+        let c = cookie.parse_set_cookie(string.as_bytes(raw))
+            ?=> |_| string.from("abbreviated year parse failed")
+        if c.expires != Some(option.unwrap(std.time.from_unix(ts, 0))) {
+            return Error("abbreviated year timestamp mismatch")
+        }
+    }
+
+    // Variant date formats all resolving to Sun, 06 Nov 1994 08:49:37 GMT (784111777).
+    let date_variants: Inline[
+        String,
+        7,
+    ] = [
+        "foo=bar; expires=Sun, 06 Nov 1994 08:49:37 GMT",
+        "foo=bar; expires=06 Nov 1994 08:49:37 GMT",
+        "foo=bar; expires=Sunday, 06-Nov-94 08:49:37 GMT",
+        "foo=bar; expires=06-Nov-94 08:49:37 GMT",
+        "foo=bar; expires=Sun Nov  6 08:49:37 1994",
+        "foo=bar; expires=Nov  6 08:49:37 1994",
+        "foo=bar; expires=06-Nov-1994 08:49:37 GMT",
+    ]
+    let expected_1994 = Some(option.unwrap(std.time.from_unix(784111777, 0)))
+    for raw in date_variants {
+        let c = cookie.parse_set_cookie(string.as_bytes(raw))
+            ?=> |_| string.from("variant date parse failed")
+        if c.expires != expected_1994 {
+            return Error("variant date timestamp mismatch")
+        }
+    }
+
+    // Invalid dates are ignored per RFC 6265 §5.2.1 (including year 1600, Sep 31, 1-digit year).
+    let bad_dates: Inline[
+        String,
+        6,
+    ] = [
+        "foo=bar; expires=",
+        "foo=bar; expires=tomorrow",
+        "foo=bar; expires=Tue, 31 Sep 2015 07:28:00 GMT",
+        "foo=bar; expires=Wed, 21 Oct 1600 07:28:00 GMT",
+        "foo=bar; expires=Thu, 10-Sep-0 20:00:00 GMT",
+        "foo=bar; expires=2015-10-21T07:28:00Z",
+    ]
+    for raw in bad_dates {
+        let c = cookie.parse_set_cookie(string.as_bytes(raw))
+            ?=> |_| string.from("bad date should be ignored, not error")
+        if c.expires != None {
+            return Error("invalid date must produce expires=None")
+        }
+    }
+
+    // Year 1601 boundary accepted on write, year 1600 rejected (Go net/http).
+    let ts_1601 = option
+        .unwrap(std.time.timestamp(
+        option.unwrap(std.time.at(option.unwrap(std.time.date(1601, 1, 1)), 1, 1, 1, 0)),
+        0,
+    ))
+    let ts_1600 = option
+        .unwrap(std.time.timestamp(
+        option.unwrap(std.time.at(option.unwrap(std.time.date(1600, 1, 1)), 1, 1, 1, 0)),
+        0,
+    ))
+    list.clear(mut out)
+    let _ = cookie.write_set_cookie(
+        mut out,
+        b"c10",
+        b"v",
+        None,
+        None,
+        Some(ts_1601),
+        None,
+        false,
+        false,
+        None,
+        false,
+    )
+        ?=> |_| string.from("year 1601 should serialize")
+    if out != string.as_bytes("c10=v; Expires=Mon, 01 Jan 1601 01:01:01 GMT") {
+        return Error("year 1601 formatted date mismatch")
+    }
+    match cookie.write_set_cookie(
+        mut out,
+        b"c11",
+        b"v",
+        None,
+        None,
+        Some(ts_1600),
+        None,
+        false,
+        false,
+        None,
+        false,
+    ) {
+        Error(Invalid(0)) => {},
+        _ => return Error("year 1600 must be rejected on write"),
+    }
+
+    // Invalid Max-Age values ignored; valid & overflowing digits handled.
+    let bad_ages: Inline[String, 9] = ["", "-", "+1", "1.5", "1e3", "0x10", "--1", "1-", "abc"]
+    for ma in bad_ages {
+        let mut line: Bytes = list.new()
+        list.append(mut line, b"foo=bar; Max-Age=")
+        list.append(mut line, string.as_bytes(ma))
+        let c = cookie.parse_set_cookie(line) ?=> |_| string.from("bad max-age parse failed")
+        if c.max_age != None {
+            return Error("malformed Max-Age must be ignored")
+        }
+    }
+    let huge = cookie.parse_set_cookie(b"foo=bar; Max-Age=999999999999999999999999999999")
+        ?=> |_| string.from("huge max-age failed")
+    if huge.max_age != Some(9223372036854775807) {
+        return Error("huge positive Max-Age must saturate to i64 max")
+    }
+    let huge_neg = cookie.parse_set_cookie(b"foo=bar; Max-Age=-999999999999999999999999999999")
+        ?=> |_| string.from("huge neg max-age failed")
+    if huge_neg.max_age != Some(-9223372036854775808) {
+        return Error("huge negative Max-Age must saturate to i64 min")
+    }
+    Ok(())
+}
+
+@test
+pub fn cookie_control_chars_and_delimiters_rejected() -> Result[(), String] {
+    // Every CTL byte except HTAB (0x09) must be rejected in parse_set_cookie & parse_cookie.
+    for b in 0u64 .. 128 {
+        if b <= 8 || (b >= 10 && b <= 31) || b == 127 {
+            let ctl: u8 = int.narrow(b)
+            let mut wire: Bytes = list.new()
+            list.append(mut wire, b"foo=ba")
+            let _ = list.push(mut wire, ctl)
+            list.append(mut wire, b"r")
+            match cookie.parse_set_cookie(wire) {
+                Error(InvalidControl(6)) => {},
+                _ => return Error("expected InvalidControl for CTL byte in Set-Cookie"),
+            }
+            let mut pairs: List[cookie.Pair] = list.new()
+            match cookie.parse_cookie(mut pairs, wire, 4) {
+                Error(InvalidControl(6)) => {},
+                _ => return Error("expected InvalidControl for CTL byte in Cookie"),
+            }
+        }
+    }
+    // HTAB (0x09) whitespace around pair and attributes IS allowed.
+    let tabbed = cookie.parse_set_cookie(b"\tfoo\t=\tbar\t;\tPath\t=\t/\t;\tHttpOnly\t")
+        ?=> |_| string.from("HTAB whitespace should be allowed")
+    if !tabbed.http_only || tabbed.path == None {
+        return Error("HTAB attribute parse mismatch")
+    }
+
+    // Missing pair, empty name, bad token chars, bad cookie-octet delimiters.
+    let invalid_wires: Inline[
+        String,
+        10,
+    ] = [
+        "bar",
+        "=bar",
+        " =bar",
+        "a b=1",
+        "a(b)=1",
+        "a=b c",
+        "a=b,c",
+        "a=b\\c",
+        "a=\"unclosed",
+        "a=\"bad\"quote\"",
+    ]
+    for w in invalid_wires {
+        match cookie.parse_set_cookie(string.as_bytes(w)) {
+            Error(Invalid(_)) => {},
+            _ => return Error("malformed cookie wire should fail"),
+        }
+    }
+
+    // Go net/http invalid domain rejection on serialize.
+    let bad_domains: Inline[String, 4] = ["wrong;bad.abc", "bad-.abc", "::1", ".example.com"]
+    let mut out: Bytes = list.new()
+    for d in bad_domains {
+        match cookie.write_set_cookie(
+            mut out,
+            b"k",
+            b"v",
+            Some(clone(string.as_bytes(d))),
+            None,
+            None,
+            None,
+            false,
+            false,
+            None,
+            false,
+        ) {
+            Error(Invalid(_)) => {},
+            _ => return Error("invalid domain must be rejected by serializer"),
+        }
+    }
+
+    // Legacy last-Path relative override resets path to None (RFC 6265 §5.2.4).
+    let wire = b"a=b; Expires=23:59:59 31 dec 99; Domain=.example.com; Path=/old; Path=relative"
+    let c = cookie.parse_set_cookie(wire) ?=> |_| string.from("legacy cookie parse failed")
+    if c.expires != Some(option.unwrap(std.time.from_unix(946684799, 0)))
+        || piece(wire, option.unwrap(c.domain)) != b"example.com"
+        || c.path != None {
+        return Error("legacy date/domain/path override mismatch")
+    }
+    Ok(())
+}
+
+@test
+pub fn cookie_samesite_and_prefixes() -> Result[(), String] {
+    // Case-insensitive SameSite parsing (cookie-rs).
+    let s1 = cookie.parse_set_cookie(b"a=1; samesite=STrICT") ?=> |_| string.from("strict failed")
+    let s2 = cookie.parse_set_cookie(b"a=1; SameSITE=LAX") ?=> |_| string.from("lax failed")
+    let s3 = cookie.parse_set_cookie(b"a=1; SameSite=nOne") ?=> |_| string.from("none failed")
+    let s4 = cookie.parse_set_cookie(b"a=1; SameSite=bogus") ?=> |_| string.from("bogus failed")
+    if s1.same_site != Some(Strict)
+        || s2.same_site != Some(Lax)
+        || s3.same_site != Some(SameSiteNone)
+        || s4.same_site != None {
+        return Error("SameSite parsing mismatch")
+    }
+
+    // __Host- prefix validation (including case-insensitive __host-).
+    match cookie.validate_prefixes(b"__Host-sid", None, Some(b"/"), false, false) {
+        Error(PrefixViolation(HostRequiresSecure)) => {},
+        _ => return Error("__Host- must require Secure"),
+    }
+    match cookie.validate_prefixes(b"__host-sid", Some(b"example.com"), Some(b"/"), true, false) {
+        Error(PrefixViolation(HostForbidsDomain)) => {},
+        _ => return Error("__host- must forbid Domain"),
+    }
+    match cookie.validate_prefixes(b"__Host-sid", None, Some(b"/app"), true, false) {
+        Error(PrefixViolation(HostRequiresRootPath)) => {},
+        _ => return Error("__Host- must require Path=/"),
+    }
+    match cookie.validate_prefixes(b"__Host-sid", None, None, true, false) {
+        Error(PrefixViolation(HostRequiresRootPath)) => {},
+        _ => return Error("__Host- without Path must fail"),
+    }
+    let _ = cookie.validate_prefixes(b"__Host-sid", None, Some(b"/"), true, false)
+        ?=> |_| string.from("valid __Host- should pass")
+
+    // __Secure- prefix validation (including case-insensitive __secure-).
+    match cookie.validate_prefixes(
+        b"__Secure-sid",
+        Some(b"example.com"),
+        Some(b"/"),
+        false,
+        false,
+    ) {
+        Error(PrefixViolation(SecureRequiresSecure)) => {},
+        _ => return Error("__Secure- must require Secure"),
+    }
+    match cookie.validate_prefixes(b"__secure-sid", None, None, false, false) {
+        Error(PrefixViolation(SecureRequiresSecure)) => {},
+        _ => return Error("__secure- must require Secure"),
+    }
+    let _ = cookie.validate_prefixes(
+        b"__Secure-sid",
+        Some(b"example.com"),
+        Some(b"/app"),
+        true,
+        false,
+    )
+        ?=> |_| string.from("valid __Secure- should pass")
+
+    // Partitioned (CHIPS) requires Secure.
+    match cookie.validate_prefixes(b"sid", None, Some(b"/"), false, true) {
+        Error(PrefixViolation(PartitionedRequiresSecure)) => {},
+        _ => return Error("Partitioned must require Secure"),
+    }
+    let _ = cookie.validate_prefixes(b"sid", None, Some(b"/"), true, true)
+        ?=> |_| string.from("valid Partitioned should pass")
+
+    // format_cookie enforces prefix validation too.
+    let mut bad = cookie.new_cookie("__Host-token", "xyz")
+    bad.secure = true
+    bad.path = Some(string.from("/sub"))
+    match cookie.format_cookie(bad) {
+        Error(PrefixViolation(HostRequiresRootPath)) => {},
+        _ => return Error("format_cookie must enforce __Host- path rule"),
+    }
+    Ok(())
+}
+
+@test
+pub fn cookie_jar_matching_and_lifecycle() -> Result[(), String] {
+    // Domain matching helpers (RFC 6265 §5.1.3).
+    if !cookie.domain_matches("example.com", "example.com")
+        || !cookie.domain_matches("api.example.com", ".example.com")
+        || !cookie.domain_matches("SUB.EXAMPLE.COM", "example.com")
+        || cookie.domain_matches("notexample.com", "example.com")
+        || cookie.domain_matches("example.com", "sub.example.com")
+        || cookie.domain_matches("127.0.0.1", "0.0.1")
+        || !cookie.domain_matches("127.0.0.1", "127.0.0.1") {
+        return Error("domain_matches invariant failed")
+    }
+
+    // Default path & path matching helpers (RFC 6265 §5.1.4).
+    if cookie.default_path("") != "/"
+        || cookie.default_path("relative") != "/"
+        || cookie.default_path("/file") != "/"
+        || cookie.default_path("/a/b/c") != "/a/b"
+        || cookie.default_path("/a/b/") != "/a/b" {
+        return Error("default_path invariant failed")
+    }
+    if !cookie.path_matches("/app", "/app")
+        || !cookie.path_matches("/app/settings", "/app")
+        || !cookie.path_matches("/app/settings", "/app/")
+        || cookie.path_matches("/apple", "/app")
+        || !cookie.path_matches("/anything", "/") {
+        return Error("path_matches invariant failed")
+    }
+
+    let mut j = cookie.jar()
+    let t0: i64 = 1700000000
+
+    // Host-only cookie (no Domain attribute).
+    let stored1 = cookie.jar_store(mut j, "app.example.com", "/v1/items", true, t0, b"host=1")
+        ?=> |_| string.from("store host cookie failed")
+    if !stored1 {
+        return Error("host cookie should be stored")
+    }
+    // Domain cookie matching parent domain.
+    let stored2 = cookie.jar_store(
+        mut j,
+        "app.example.com",
+        "/v1/items",
+        true,
+        t0,
+        b"shared=2; Domain=example.com; Path=/; Max-Age=60",
+    )
+        ?=> |_| string.from("store domain cookie failed")
+    if !stored2 {
+        return Error("domain cookie should be stored")
+    }
+    // Secure cookie on HTTPS.
+    let stored3 = cookie.jar_store(
+        mut j,
+        "app.example.com",
+        "/",
+        true,
+        t0,
+        b"__Host-sec=3; Path=/; Secure; HttpOnly",
+    )
+        ?=> |_| string.from("store __Host- cookie failed")
+    if !stored3 {
+        return Error("__Host- cookie over HTTPS should be stored")
+    }
+    // Reject cross-domain cookie.
+    let cross = cookie.jar_store(
+        mut j,
+        "app.example.com",
+        "/",
+        true,
+        t0,
+        b"evil=x; Domain=other.com",
+    )
+        ?=> |_| string.from("cross-domain store failed")
+    if cross {
+        return Error("cross-domain cookie must be rejected")
+    }
+    // Reject Secure & __Host- cookie over plain HTTP.
+    let insecure_sec = cookie.jar_store(mut j, "app.example.com", "/", false, t0, b"s=1; Secure")
+        ?=> |_| string.from("insecure secure store failed")
+    if insecure_sec {
+        return Error("Secure cookie over HTTP must be rejected")
+    }
+    let insecure_host = cookie.jar_store(
+        mut j,
+        "app.example.com",
+        "/",
+        false,
+        t0,
+        b"__Host-x=1; Path=/; Secure",
+    )
+        ?=> |_| string.from("insecure host store failed")
+    if insecure_host {
+        return Error("__Host- cookie over HTTP must be rejected")
+    }
+
+    // Matching on app.example.com /v1/users over HTTPS:
+    // Longest path first (/v1 before /), then creation order (shared before __Host-sec).
+    let hdr_https = cookie.jar_cookie_header(j, "app.example.com", "/v1/users", true, t0 + 30)
+    if hdr_https != "host=1; shared=2; __Host-sec=3" {
+        return Error("HTTPS cookie match order mismatch")
+    }
+    // Plain HTTP omits Secure __Host-sec.
+    let hdr_http = cookie.jar_cookie_header(j, "app.example.com", "/v1/users", false, t0 + 30)
+    if hdr_http != "host=1; shared=2" {
+        return Error("HTTP cookie match must exclude Secure cookies")
+    }
+    // Sibling subdomain sees domain cookie only (not host-only, not __Host-).
+    let hdr_sub = cookie.jar_cookie_header(j, "other.example.com", "/v1/users", true, t0 + 30)
+    if hdr_sub != "shared=2" {
+        return Error("sibling subdomain must only receive domain cookie")
+    }
+    // Expiration at t0 + 60 expires shared (Max-Age=60).
+    let hdr_expired = cookie.jar_cookie_header(j, "app.example.com", "/v1/users", true, t0 + 60)
+    if hdr_expired != "host=1; __Host-sec=3" {
+        return Error("expired cookie must not match")
+    }
+    let pruned = cookie.jar_prune(mut j, t0 + 60)
+    if pruned != 1 || cookie.jar_len(j) != 2 {
+        return Error("jar_prune should remove exactly 1 expired cookie")
+    }
+
+    // Max-Age takes precedence over Expires (RFC 6265 §5.3): Max-Age=0 deletes even with future Expires.
+    let del = cookie.jar_store(
+        mut j,
+        "app.example.com",
+        "/v1/items",
+        true,
+        t0 + 65,
+        b"host=; Max-Age=0; Expires=Fri, 31 Dec 2099 23:59:59 GMT",
+    )
+        ?=> |_| string.from("delete via Max-Age=0 failed")
+    if del || cookie.jar_len(j) != 1 {
+        return Error("Max-Age=0 must override future Expires and delete existing cookie")
+    }
+    Ok(())
+}

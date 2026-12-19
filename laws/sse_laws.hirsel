@@ -1,0 +1,361 @@
+// WHATWG Server-Sent Events (SSE) conformance laws.
+// Incorporates vectors from Hirsel std and web-platform-tests/wpt eventsource/ (BSD-3-Clause).
+
+fn sse_split(wire: Bytes, split: u64, expected: String, last: String, retry: Option[u64]) -> bool {
+    let mut d = sse.decoder(256)
+    let mut seen: Bytes = list.with_capacity(256)
+    for (start, stop) in [(0u64, split), (split, list.len(wire))] {
+        let progress = match sse.feed(
+            mut d,
+            list.slice(wire, start, stop),
+            fn(name: Bytes, data: Bytes, id: Bytes) -> sse.FeedControl[()] {
+                list.append(mut seen, name)
+                list.append(mut seen, string.as_bytes("|"))
+                list.append(mut seen, data)
+                list.append(mut seen, string.as_bytes("|"))
+                list.append(mut seen, id)
+                list.append(mut seen, string.as_bytes(";"))
+                Continue
+            },
+        ) {
+            Ok(take p) => take p,
+            Error(_) => return false,
+        }
+        if progress != Consumed(stop - start) {
+            return false
+        }
+    }
+    sse.finish(mut d)
+    seen == string.as_bytes(expected)
+        && sse.last_event_id(d) == string.as_bytes(last)
+        && sse.retry_ms(d) == retry
+}
+
+@test
+pub fn wpt_eventsource_encode_vectors() -> Result[(), String] {
+    let rows: Inline[
+        (String, Option[String], String),
+        6,
+    ] = [
+        ("", None, "data: \n\n"),
+        ("\n", None, "data: \ndata: \n\n"),
+        ("test", None, "data: test\n\n"),
+        ("\ttest\r\r\ntest", None, "data: \ttest\ndata: \ndata: test\n\n"),
+        ("test\r\n\ntest", None, "data: test\ndata: \ndata: test\n\n"),
+        ("hello", Some("\u{2026}"), "id: \u{2026}\ndata: hello\n\n"),
+    ]
+    for (data, id, wire) in rows {
+        let mut out = sse.buffer(64)
+        let _ = sse.event(mut out, None, id, string.as_bytes(data))
+            ?=> |_| string.from("sse.event failed")
+        if sse.as_bytes(out) != string.as_bytes(wire) {
+            return Error("encoded SSE wire bytes mismatch")
+        }
+    }
+    Ok(())
+}
+
+@test
+pub fn whatwg_examples_all_chunk_splits() -> Result[(), String] {
+    let rows: Inline[
+        (String, String, String, Option[u64]),
+        5,
+    ] = [
+        ("data: YHOO\ndata: +2\ndata: 10\n\n", "message|YHOO\n+2\n10|;", "", None),
+        (
+            ": test stream\r\n\r\ndata: first event\r\nid: 1\r\rdata:second event\nid\n\ndata:  third event\n\n",
+            "message|first event|1;message|second event|;message| third event|;",
+            "",
+            None,
+        ),
+        ("data\n\ndata\ndata\n\ndata:", "message||;message|\n|;", "", None),
+        ("data:test\n\ndata: test\n\n", "message|test|;message|test|;", "", None),
+        (
+            "\u{feff}id: \u{e9}\r\nretry: 0025\r\n\r\nevent: update\ndata: caf\u{e9}\nid: no\0pe\nretry: +30\nretry: 99ms\n\nid: ignored\ndata: unfinished\n",
+            "update|caf\u{e9}|\u{e9};",
+            "\u{e9}",
+            Some(25),
+        ),
+    ]
+    for (source, expected, last, retry) in rows {
+        let raw = string.as_bytes(source)
+        for i in 0u64 .. list.len(raw) + 1 {
+            if !sse_split(raw, i, expected, last, retry) {
+                return Error("WHATWG split stream decode mismatch")
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+pub fn wpt_bom_handling() -> Result[(), String] {
+    // format-bom.any.js: only a single leading BOM at byte 0 is stripped.
+    let single = string.as_bytes("\u{feff}data:1\n\n\u{feff}data:2\n\ndata:3\n\n")
+    let ev1 = sse.decode_all(single, 128) ?=> |_| string.from("single BOM decode failed")
+    if list.len(ev1) != 2 || ev1[0].data != "1" || ev1[1].data != "3" {
+        return Error("WPT format-bom mismatch")
+    }
+
+    // format-bom-2.any.js: double BOM strips only the first BOM, leaving "\ufeffdata" unknown.
+    let double = string.as_bytes("\u{feff}\u{feff}data:1\n\ndata:2\n\ndata:3\n\n")
+    let ev2 = sse.decode_all(double, 128) ?=> |_| string.from("double BOM decode failed")
+    if list.len(ev2) != 2 || ev2[0].data != "2" || ev2[1].data != "3" {
+        return Error("WPT format-bom-2 mismatch")
+    }
+
+    // format-bom-split.any.js: BOM split after first byte across chunks.
+    let mut d = sse.decoder(128)
+    let mut got: List[String] = list.new()
+    let c1: Bytes = [0xef]
+    let c2: Bytes = [0xbb, 0xbf, b'd', b'a', b't', b'a', b':', b'1', b'\n', b'\n']
+    let _ = sse.feed(
+        mut d,
+        c1,
+        fn(_n: Bytes, data: Bytes, _id: Bytes) -> sse.FeedControl[()] {
+            list.push(mut got, result.unwrap(string.from_utf8(clone(data))))
+            Continue
+        },
+    )
+        ?=> |_| string.from("split BOM chunk 1 failed")
+    let _ = sse.feed(
+        mut d,
+        c2,
+        fn(_n: Bytes, data: Bytes, _id: Bytes) -> sse.FeedControl[()] {
+            list.push(mut got, result.unwrap(string.from_utf8(clone(data))))
+            Continue
+        },
+    )
+        ?=> |_| string.from("split BOM chunk 2 failed")
+    if list.len(got) != 1 || got[0] != "1" {
+        return Error("WPT format-bom-split mismatch")
+    }
+
+    // format-bom-utf-16.any.js: UTF-16LE/BE BOM is NOT stripped; first line ignored.
+    let utf16_le: Bytes = [
+        0xff,
+        0xfe,
+        b'd',
+        b'a',
+        b't',
+        b'a',
+        b':',
+        b'1',
+        b'\n',
+        b'\n',
+        b'd',
+        b'a',
+        b't',
+        b'a',
+        b':',
+        b'2',
+        b'\n',
+        b'\n',
+    ]
+    let ev_le = sse.decode_all(utf16_le, 128) ?=> |_| string.from("UTF-16LE BOM decode failed")
+    if list.len(ev_le) != 1 || ev_le[0].data != "2" {
+        return Error("WPT format-bom-utf-16 LE mismatch")
+    }
+    Ok(())
+}
+
+@test
+pub fn wpt_field_parsing_comments_and_nulls() -> Result[(), String] {
+    // format-field-parsing.any.js
+    let wire =
+        b"data:\0\ndata:  2\rData:1\ndata\0:2\ndata:1\r\0data:4\nda-ta:3\rdata_5\ndata:3\rdata:\r\n data:32\ndata:4\n\n"
+    let ev = sse.decode_all(wire, 256) ?=> |_| string.from("field parsing decode failed")
+    if list.len(ev) != 1 || string.as_bytes(ev[0].data) != b"\0\n 2\n1\n3\n\n4" {
+        return Error("WPT format-field-parsing mismatch")
+    }
+
+    // format-comments.any.js
+    let comments =
+        b"data:1\r:\0\n:\r\ndata:2\n:comment line\rdata:3\n:data:fail\r:another\ndata:4\n\n"
+    let cev = sse.decode_all(comments, 256) ?=> |_| string.from("comments decode failed")
+    if list.len(cev) != 1 || cev[0].data != "1\n2\n3\n4" {
+        return Error("WPT format-comments mismatch")
+    }
+
+    // format-field-unknown.any.js
+    let unknown =
+        b"data:test\n data\ndata\nfoobar:xxx\njustsometext\n:thisisacommentyay\ndata:test\n\n"
+    let uev = sse.decode_all(unknown, 256) ?=> |_| string.from("unknown field decode failed")
+    if list.len(uev) != 1 || uev[0].data != "test\n\ntest" {
+        return Error("WPT format-field-unknown mismatch")
+    }
+
+    // format-field-event.any.js and format-field-event-empty.any.js
+    let ev_types = sse.decode_all(b"event:test\ndata:x\n\ndata:y\n\nevent: \ndata:z\n\n", 128)
+        ?=> |_| string.from("event type decode failed")
+    if list.len(ev_types) != 3
+        || ev_types[0].event_type != "test"
+        || ev_types[1].event_type != "message"
+        || ev_types[2].event_type != "message" {
+        return Error("WPT event field reset / empty mismatch")
+    }
+
+    // format-field-id-null.window.js: NUL in id is ignored, preserving prior id.
+    let id_null = sse.decode_all(b"id: good\ndata: 1\n\nid: bad\0id\ndata: 2\n\n", 128)
+        ?=> |_| string.from("id null decode failed")
+    if list.len(id_null) != 2
+        || id_null[0].last_event_id != "good"
+        || id_null[1].last_event_id != "good" {
+        return Error("NUL in id must be ignored")
+    }
+
+    // Invalid UTF-8 bytes in data replaced with U+FFFD.
+    let bad_utf8: Bytes = [b'd', b'a', b't', b'a', b':', b'a', 0xff, b'b', b'\n', b'\n']
+    let rev = sse.decode_all(bad_utf8, 128) ?=> |_| string.from("invalid UTF-8 decode failed")
+    if list.len(rev) != 1 || rev[0].data != "a\u{fffd}b" {
+        return Error("invalid UTF-8 must be replaced with U+FFFD")
+    }
+    Ok(())
+}
+
+@test
+pub fn sse_retry_overflow_and_feed_control() -> Result[(), String] {
+    let mut d = sse.decoder(128)
+    let mut seen: Bytes = list.with_capacity(64)
+    let first_wire = string.as_bytes("retry: 1234567890123456789012345678\ndata: after\n\n")
+    let first = sse.feed(
+        mut d,
+        first_wire,
+        fn(name: Bytes, data: Bytes, id: Bytes) -> sse.FeedControl[()] {
+            list.append(mut seen, name)
+            list.append(mut seen, string.as_bytes("|"))
+            list.append(mut seen, data)
+            list.append(mut seen, string.as_bytes("|"))
+            list.append(mut seen, id)
+            list.append(mut seen, string.as_bytes(";"))
+            Continue
+        },
+    )
+        ?=> |_| string.from("retry overflow feed failed")
+    if first != Consumed(list.len(first_wire))
+        || seen != string.as_bytes("message|after|;")
+        || sse.retry_ms(d) != None {
+        return Error("retry overflow must be ignored without dropping events")
+    }
+    let second_wire = string.as_bytes("retry: 1500\nretry: 5000x\n")
+    let _ = sse.feed(
+        mut d,
+        second_wire,
+        fn(_n: Bytes, _d: Bytes, _i: Bytes) -> sse.FeedControl[()] {
+            Continue
+        },
+    )
+        ?=> |_| string.from("second retry feed failed")
+    if sse.retry_ms(d) != Some(1500) {
+        return Error("bogus trailing retry must not overwrite valid retry")
+    }
+
+    // Stop / Resume and Fail callback control.
+    let wire = string.as_bytes("data: A\n\ndata: B\r\n\r\nid: third\nretry: 50\ndata: C\n\n")
+    let mut d2 = sse.decoder(64)
+    let mut out2: Bytes = list.with_capacity(8)
+    let p = sse.feed(
+        mut d2,
+        wire,
+        fn(_n: Bytes, data: Bytes, _i: Bytes) -> sse.FeedControl[()] {
+            list.append(mut out2, data)
+            if data == string.as_bytes("B") {
+                Stop
+            } else {
+                Continue
+            }
+        },
+    )
+        ?=> |_| string.from("stop control failed")
+    let Stopped(at) = p else {
+        return Error("expected Stopped")
+    }
+    if at != 20 || out2 != b"AB" {
+        return Error("Stop offset mismatch")
+    }
+    let resumed = sse.feed(
+        mut d2,
+        list.slice(wire, at, list.len(wire)),
+        fn(_n: Bytes, data: Bytes, _i: Bytes) -> sse.FeedControl[()] {
+            list.append(mut out2, data)
+            Continue
+        },
+    )
+        ?=> |_| string.from("resume feed failed")
+    if resumed != Consumed(list.len(wire) - 20)
+        || out2 != b"ABC"
+        || sse.retry_ms(d2) != Some(50)
+        || sse.last_event_id(d2) != b"third" {
+        return Error("resumed stream state mismatch")
+    }
+
+    // Bounded buffer limit rejects oversized lines and stops decoder cleanly.
+    let mut bounded = sse.decoder(8)
+    match sse.feed(
+        mut bounded,
+        b"data: 1234567890\n\n",
+        fn(_n: Bytes, _d: Bytes, _i: Bytes) -> sse.FeedControl[()] {
+            Continue
+        },
+    ) {
+        Error(Decode(TooLarge, 8)) => {},
+        _ => return Error("expected Decode(TooLarge, 8) on line overflow"),
+    }
+    Ok(())
+}
+
+@test
+pub fn sse_encoder_injection_and_round_trip() -> Result[(), String] {
+    // Reject CR/LF in event name, CR/LF/NUL in id, invalid UTF-8 in data.
+    let mut buf = sse.buffer(128)
+    match sse.event(mut buf, Some("bad\nevent"), None, b"ok") {
+        Error(Field) => {},
+        _ => return Error("LF in event name must fail with Field"),
+    }
+    match sse.event(mut buf, Some("bad\revent"), None, b"ok") {
+        Error(Field) => {},
+        _ => return Error("CR in event name must fail with Field"),
+    }
+    match sse.event(mut buf, None, Some("id\0bad"), b"ok") {
+        Error(Field) => {},
+        _ => return Error("NUL in id must fail with Field"),
+    }
+    match sse.event(mut buf, None, Some("id\nbad"), b"ok") {
+        Error(Field) => {},
+        _ => return Error("LF in id must fail with Field"),
+    }
+    let bad_data: Bytes = [0xff, 0xfe]
+    match sse.event(mut buf, None, None, bad_data) {
+        Error(Utf8) => {},
+        _ => return Error("invalid UTF-8 data must fail with Utf8"),
+    }
+    if list.len(sse.as_bytes(buf)) != 0 {
+        return Error("failed encodes must leave EventBuf unchanged")
+    }
+
+    // Multi-line comment cannot inject a synthetic `data:` line.
+    let _ = sse.comment(mut buf, "keepalive\ndata: injected\r\nid: evil")
+        ?=> |_| string.from("comment encode failed")
+    let _ = sse.retry(mut buf, 2500) ?=> |_| string.from("retry encode failed")
+    let encoded = sse.encode_event(Some("chat"), Some("42"), "line1\r\nline2\rline3\nline4")
+        ?=> |_| string.from("encode_event failed")
+    let mut combined: Bytes = list.new()
+    list.append(mut combined, sse.as_bytes(buf))
+    list.append(mut combined, string.as_bytes(encoded))
+    let decoded = sse.decode_all(combined, 256) ?=> |_| string.from("round-trip decode failed")
+    if list.len(decoded) != 1
+        || decoded[0].event_type != "chat"
+        || decoded[0].last_event_id != "42"
+        || decoded[0].data != "line1\nline2\nline3\nline4" {
+        return Error("SSE comment injection guard or round-trip failed")
+    }
+
+    // head_defaults check.
+    let mut hdrs: List[(Bytes, Bytes)] = list.new()
+    list.push(mut hdrs, (clone(b"Content-Type"), clone(b"text/event-stream; charset=utf-8")))
+    let hd = sse.head_defaults(hdrs)
+    if !hd.event_stream || !hd.cache_control_default || !hd.accel_buffering_default {
+        return Error("head_defaults mismatch for bare event-stream")
+    }
+    Ok(())
+}

@@ -1,0 +1,522 @@
+//! RFC 9111 §5.2 `Cache-Control` directive parser and deterministic builder.
+//!
+//! Zero-authority, pure Hirsel implementation supporting RFC 9111 standard
+//! request and response directives, RFC 5861 (`stale-while-revalidate`,
+//! `stale-if-error`), RFC 8246 (`immutable`), quoted-string escaping, field-name
+//! lists (`private="..."`, `no-cache="..."`), and arbitrary extension directives.
+
+pub type Error: key = Invalid(u64) | InvalidDeltaSeconds(u64) | TooMany
+
+pub type Directive: send {
+    name: String,
+    value: Option[String],
+}
+
+pub type CacheControl: send {
+    max_age: Option[u64],
+    s_maxage: Option[u64],
+    max_stale: bool,
+    max_stale_secs: Option[u64],
+    min_fresh: Option[u64],
+    stale_while_revalidate: Option[u64],
+    stale_if_error: Option[u64],
+    is_public: bool,
+    is_private: bool,
+    private_fields: List[String],
+    no_cache: bool,
+    no_cache_fields: List[String],
+    no_store: bool,
+    no_transform: bool,
+    must_revalidate: bool,
+    proxy_revalidate: bool,
+    must_understand: bool,
+    only_if_cached: bool,
+    immutable: bool,
+    extensions: List[Directive],
+}
+
+fn is_tchar(b: u8) -> bool noalloc {
+    int.is_ascii_alpha(b)
+        || int.is_ascii_digit(b)
+        || b == b'!'
+        || b == b'#'
+        || b == b'$'
+        || b == b'%'
+        || b == b'&'
+        || b == b'\''
+        || b == b'*'
+        || b == b'+'
+        || b == b'-'
+        || b == b'.'
+        || b == b'^'
+        || b == b'_'
+        || b == b'`'
+        || b == b'|'
+        || b == b'~'
+}
+
+fn is_valid_token(b: Bytes) -> bool noalloc {
+    let n = list.len(b)
+    if n == 0 {
+        return false
+    }
+    for i in 0u64 .. n {
+        if !is_tchar(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn is_qdtext(b: u8) -> bool noalloc {
+    b == 9
+        || b == 0x20
+        || b == 0x21
+        || (b >= 0x23 && b <= 0x5b)
+        || (b >= 0x5d && b <= 0x7e)
+        || b >= 0x80
+}
+
+fn is_quoted_pair_char(b: u8) -> bool noalloc {
+    b == 9 || (b >= 0x20 && b <= 0x7e) || b >= 0x80
+}
+
+fn skip_ows(data: Bytes, start: u64, end: u64) -> u64 noalloc {
+    let mut i = start
+    while i < end && (data[i] == b' ' || data[i] == 9) {
+        i += 1
+    }
+    i
+}
+
+fn lowercase_bytes(raw: Bytes) -> String {
+    let mut out: Bytes = list.with_capacity(list.len(raw))
+    for i in 0u64 .. list.len(raw) {
+        let _ = list.push(mut out, int.to_ascii_lower(raw[i]))
+    }
+    result.unwrap(string.from_utf8(take out))
+}
+
+fn parse_quoted_string(data: Bytes, start: u64, end: u64) -> Result[(String, u64), Error] {
+    if start >= end || data[start] != b'"' {
+        return Error(Invalid(start))
+    }
+    let mut at = start + 1
+    let mut buf: Bytes = list.new()
+    while at < end {
+        let c = data[at]
+        if c == b'"' {
+            match string.from_utf8(take buf) {
+                Ok(take s) => return Ok((take s, at + 1)),
+                Error(_) => return Error(Invalid(start)),
+            }
+        }
+        if c == b'\\' {
+            at += 1
+            if at >= end || !is_quoted_pair_char(data[at]) {
+                return Error(Invalid(at))
+            }
+            let _ = list.push(mut buf, data[at])
+            at += 1
+        } else if is_qdtext(c) {
+            let _ = list.push(mut buf, c)
+            at += 1
+        } else {
+            return Error(Invalid(at))
+        }
+    }
+    Error(Invalid(end))
+}
+
+/// Parses raw `Cache-Control` directives (`token [ "=" ( token / quoted-string ) ]`)
+/// preserving order and lowercasing directive names.
+pub fn parse_directives(input: Bytes, max_directives: u64) -> Result[List[Directive], Error] {
+    let n = list.len(input)
+    let mut at: u64 = 0
+    let mut out: List[Directive] = list.new()
+    while at < n {
+        at = skip_ows(input, at, n)
+        if at >= n {
+            break
+        }
+        if input[at] == b',' {
+            at += 1
+            continue
+        }
+        if list.len(out) == max_directives {
+            return Error(TooMany)
+        }
+        let name_start = at
+        while at < n && is_tchar(input[at]) {
+            at += 1
+        }
+        if at == name_start {
+            return Error(Invalid(name_start))
+        }
+        let name = lowercase_bytes(list.slice(input, name_start, at))
+        let mut value: Option[String] = None
+        if at < n && input[at] == b'=' {
+            at += 1
+            if at >= n {
+                return Error(Invalid(at))
+            }
+            if input[at] == b'"' {
+                let (val, next) = parse_quoted_string(input, at, n)?
+                value = Some(take val)
+                at = next
+            } else {
+                let val_start = at
+                while at < n && is_tchar(input[at]) {
+                    at += 1
+                }
+                if at == val_start {
+                    return Error(Invalid(val_start))
+                }
+                let copied = clone(list.slice(input, val_start, at))
+                value = Some(result.unwrap(string.from_utf8(take copied)))
+            }
+        }
+        list.push(mut out, Directive(name: take name, value: take value))
+        at = skip_ows(input, at, n)
+        if at < n {
+            if input[at] != b',' {
+                return Error(Invalid(at))
+            }
+            at += 1
+        }
+    }
+    Ok(take out)
+}
+
+/// Returns an empty `CacheControl` struct with all directives unset.
+pub fn empty() -> CacheControl noalloc {
+    CacheControl(
+        max_age: None,
+        s_maxage: None,
+        max_stale: false,
+        max_stale_secs: None,
+        min_fresh: None,
+        stale_while_revalidate: None,
+        stale_if_error: None,
+        is_public: false,
+        is_private: false,
+        private_fields: list.new(),
+        no_cache: false,
+        no_cache_fields: list.new(),
+        no_store: false,
+        no_transform: false,
+        must_revalidate: false,
+        proxy_revalidate: false,
+        must_understand: false,
+        only_if_cached: false,
+        immutable: false,
+        extensions: list.new(),
+    )
+}
+
+/// Preset: `no-store`.
+pub fn no_store_policy() -> CacheControl noalloc {
+    let mut cc = empty()
+    cc.no_store = true
+    take cc
+}
+
+/// Preset: `public, max-age=<secs>, immutable`.
+pub fn immutable_public(max_age_secs: u64) -> CacheControl noalloc {
+    let mut cc = empty()
+    cc.is_public = true
+    cc.max_age = Some(max_age_secs)
+    cc.immutable = true
+    take cc
+}
+
+/// Preset: `private, no-cache`.
+pub fn private_revalidate() -> CacheControl noalloc {
+    let mut cc = empty()
+    cc.is_private = true
+    cc.no_cache = true
+    take cc
+}
+
+fn parse_delta_seconds(val: String, pos: u64) -> Result[u64, Error] noalloc {
+    let raw = string.as_bytes(val)
+    let n = list.len(raw)
+    if n == 0 {
+        return Error(InvalidDeltaSeconds(pos))
+    }
+    for i in 0u64 .. n {
+        if !int.is_ascii_digit(raw[i]) {
+            return Error(InvalidDeltaSeconds(pos))
+        }
+    }
+    match int.parse_decimal_span(raw, 0, n, 18446744073709551615) {
+        Ok(secs) => Ok(secs),
+        // RFC 9111 §1.2.2: valid all-digit delta-seconds exceeding representable
+        // range saturates to the greatest representable value.
+        Error(_) => Ok(18446744073709551615),
+    }
+}
+
+fn append_field_list(mut out: List[String], raw_list: String, pos: u64) -> Result[(), Error] {
+    let b = string.as_bytes(raw_list)
+    let n = list.len(b)
+    let mut at: u64 = 0
+    while at < n {
+        let end = match list.find_byte(b, at, n, b',') {
+            Some(i) => i,
+            None => n,
+        }
+        let lo = skip_ows(b, at, end)
+        let mut hi = end
+        while hi > lo && (b[hi - 1] == b' ' || b[hi - 1] == 9) {
+            hi -= 1
+        }
+        if lo < hi {
+            let slice = list.slice(b, lo, hi)
+            if !is_valid_token(slice) {
+                return Error(Invalid(pos))
+            }
+            list.push(mut out, result.unwrap(string.from_utf8(clone(slice))))
+        }
+        at = if end == n {
+            n
+        } else {
+            end + 1
+        }
+    }
+    Ok(())
+}
+
+/// Parses a `Cache-Control` header value into a structured `CacheControl`.
+pub fn parse(input: Bytes, max_directives: u64) -> Result[CacheControl, Error] {
+    let dirs = parse_directives(input, max_directives)?
+    let mut cc = empty()
+    for i in 0u64 .. list.len(dirs) {
+        let name = string.from(dirs[i].name)
+        let val = match dirs[i].value {
+            Some(v) => Some(string.from(v)),
+            None => None,
+        }
+        if name == "max-age" {
+            let Some(v) = val else {
+                return Error(InvalidDeltaSeconds(i))
+            }
+            cc.max_age = Some(parse_delta_seconds(v, i)?)
+        } else if name == "s-maxage" {
+            let Some(v) = val else {
+                return Error(InvalidDeltaSeconds(i))
+            }
+            cc.s_maxage = Some(parse_delta_seconds(v, i)?)
+        } else if name == "max-stale" {
+            cc.max_stale = true
+            if let Some(v) = val {
+                cc.max_stale_secs = Some(parse_delta_seconds(v, i)?)
+            }
+        } else if name == "min-fresh" {
+            let Some(v) = val else {
+                return Error(InvalidDeltaSeconds(i))
+            }
+            cc.min_fresh = Some(parse_delta_seconds(v, i)?)
+        } else if name == "stale-while-revalidate" {
+            let Some(v) = val else {
+                return Error(InvalidDeltaSeconds(i))
+            }
+            cc.stale_while_revalidate = Some(parse_delta_seconds(v, i)?)
+        } else if name == "stale-if-error" {
+            let Some(v) = val else {
+                return Error(InvalidDeltaSeconds(i))
+            }
+            cc.stale_if_error = Some(parse_delta_seconds(v, i)?)
+        } else if name == "public" {
+            cc.is_public = true
+        } else if name == "private" {
+            cc.is_private = true
+            if let Some(v) = val {
+                append_field_list(mut cc.private_fields, v, i)?
+            }
+        } else if name == "no-cache" {
+            cc.no_cache = true
+            if let Some(v) = val {
+                append_field_list(mut cc.no_cache_fields, v, i)?
+            }
+        } else if name == "no-store" {
+            cc.no_store = true
+        } else if name == "no-transform" {
+            cc.no_transform = true
+        } else if name == "must-revalidate" {
+            cc.must_revalidate = true
+        } else if name == "proxy-revalidate" {
+            cc.proxy_revalidate = true
+        } else if name == "must-understand" {
+            cc.must_understand = true
+        } else if name == "only-if-cached" {
+            cc.only_if_cached = true
+        } else if name == "immutable" {
+            cc.immutable = true
+        } else {
+            list.push(mut cc.extensions, Directive(name: take name, value: take val))
+        }
+    }
+    Ok(take cc)
+}
+
+fn push_sep(mut out: Bytes, started: bool) -> bool {
+    if started {
+        list.append(mut out, string.as_bytes(", "))
+    }
+    true
+}
+
+fn push_u64_directive(mut out: Bytes, started: bool, name: String, secs: u64) -> bool {
+    let s = push_sep(mut out, started)
+    list.append(mut out, string.as_bytes(name))
+    let _ = list.push(mut out, b'=')
+    let mut digits: Inline[u8, 64] = [0; 64]
+    let start = int.radix_digits(secs, 10, mut digits)
+    for i in start .. 64 {
+        let _ = list.push(mut out, digits[i])
+    }
+    s
+}
+
+fn push_quoted_or_token(mut out: Bytes, value: Bytes) -> Result[(), Error] {
+    if is_valid_token(value) {
+        list.append(mut out, value)
+        return Ok(())
+    }
+    for i in 0u64 .. list.len(value) {
+        let b = value[i]
+        if !is_quoted_pair_char(b) {
+            return Error(Invalid(i))
+        }
+    }
+    let _ = list.push(mut out, b'"')
+    for i in 0u64 .. list.len(value) {
+        let b = value[i]
+        if b == b'"' || b == b'\\' {
+            let _ = list.push(mut out, b'\\')
+        }
+        let _ = list.push(mut out, b)
+    }
+    let _ = list.push(mut out, b'"')
+    Ok(())
+}
+
+fn push_field_directive(
+    mut out: Bytes,
+    started: bool,
+    name: String,
+    fields: List[String],
+) -> Result[bool, Error] {
+    let s = push_sep(mut out, started)
+    list.append(mut out, string.as_bytes(name))
+    if list.len(fields) > 0 {
+        for i in 0u64 .. list.len(fields) {
+            if !is_valid_token(string.as_bytes(fields[i])) {
+                return Error(Invalid(i))
+            }
+        }
+        list.append(mut out, string.as_bytes("=\""))
+        for i in 0u64 .. list.len(fields) {
+            if i > 0 {
+                list.append(mut out, string.as_bytes(", "))
+            }
+            list.append(mut out, string.as_bytes(fields[i]))
+        }
+        let _ = list.push(mut out, b'"')
+    }
+    Ok(s)
+}
+
+/// Writes `cc` in canonical deterministic order into `out`.
+/// Validates field names, extension directive names, and rejects control chars
+/// in values (leaving `out` unchanged on error).
+pub fn write(mut out: Bytes, cc: CacheControl) -> Result[(), Error] {
+    let mut tmp: Bytes = list.new()
+    let mut started = false
+    if cc.is_public {
+        started = push_sep(mut tmp, started)
+        list.append(mut tmp, string.as_bytes("public"))
+    }
+    if cc.is_private {
+        started = push_field_directive(mut tmp, started, "private", cc.private_fields)?
+    }
+    if cc.no_cache {
+        started = push_field_directive(mut tmp, started, "no-cache", cc.no_cache_fields)?
+    }
+    if cc.no_store {
+        started = push_sep(mut tmp, started)
+        list.append(mut tmp, string.as_bytes("no-store"))
+    }
+    if cc.no_transform {
+        started = push_sep(mut tmp, started)
+        list.append(mut tmp, string.as_bytes("no-transform"))
+    }
+    if cc.must_revalidate {
+        started = push_sep(mut tmp, started)
+        list.append(mut tmp, string.as_bytes("must-revalidate"))
+    }
+    if cc.proxy_revalidate {
+        started = push_sep(mut tmp, started)
+        list.append(mut tmp, string.as_bytes("proxy-revalidate"))
+    }
+    if cc.must_understand {
+        started = push_sep(mut tmp, started)
+        list.append(mut tmp, string.as_bytes("must-understand"))
+    }
+    if cc.only_if_cached {
+        started = push_sep(mut tmp, started)
+        list.append(mut tmp, string.as_bytes("only-if-cached"))
+    }
+    if let Some(secs) = cc.max_age {
+        started = push_u64_directive(mut tmp, started, "max-age", secs)
+    }
+    if let Some(secs) = cc.s_maxage {
+        started = push_u64_directive(mut tmp, started, "s-maxage", secs)
+    }
+    if cc.max_stale {
+        match cc.max_stale_secs {
+            Some(secs) => {
+                started = push_u64_directive(mut tmp, started, "max-stale", secs)
+            },
+            None => {
+                started = push_sep(mut tmp, started)
+                list.append(mut tmp, string.as_bytes("max-stale"))
+            },
+        }
+    }
+    if let Some(secs) = cc.min_fresh {
+        started = push_u64_directive(mut tmp, started, "min-fresh", secs)
+    }
+    if let Some(secs) = cc.stale_while_revalidate {
+        started = push_u64_directive(mut tmp, started, "stale-while-revalidate", secs)
+    }
+    if let Some(secs) = cc.stale_if_error {
+        started = push_u64_directive(mut tmp, started, "stale-if-error", secs)
+    }
+    if cc.immutable {
+        started = push_sep(mut tmp, started)
+        list.append(mut tmp, string.as_bytes("immutable"))
+    }
+    for i in 0u64 .. list.len(cc.extensions) {
+        let ext_name = string.as_bytes(cc.extensions[i].name)
+        if !is_valid_token(ext_name) {
+            return Error(Invalid(i))
+        }
+        started = push_sep(mut tmp, started)
+        list.append(mut tmp, ext_name)
+        if let Some(v) = cc.extensions[i].value {
+            let _ = list.push(mut tmp, b'=')
+            push_quoted_or_token(mut tmp, string.as_bytes(v))?
+        }
+    }
+    list.append(mut out, tmp)
+    Ok(())
+}
+
+/// Formats `cc` as a canonical `Cache-Control` header string.
+pub fn format(cc: CacheControl) -> Result[String, Error] {
+    let mut out: Bytes = list.new()
+    write(mut out, cc)?
+    Ok(result.unwrap(string.from_utf8(take out)))
+}

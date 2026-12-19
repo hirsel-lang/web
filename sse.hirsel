@@ -1,0 +1,505 @@
+//! WHATWG HTML Server-Sent Events (SSE) incremental decoder and deterministic
+//! encoder.
+//!
+//! Zero-authority, pure Hirsel implementation of the WHATWG `text/event-stream`
+//! format:
+//! - Incremental chunked decoder handling CR, LF, and CRLF across arbitrary
+//!   chunk splits, single leading UTF-8 BOM stripping, multi-line `data:`,
+//!   `event:`, `id:` (with NUL rejection), `retry:` (ASCII digits only),
+//!   comment lines `:`, U+FFFD replacement on invalid UTF-8, and bounded
+//!   per-buffer memory limits.
+//! - Deterministic event/comment/retry encoder safe against newline injection.
+
+pub opaque type EventBuf: send {
+    data: Bytes,
+}
+
+pub type SseError: key = Field | Utf8 | TooLarge
+
+pub type FeedControl[E] = Continue | Stop | Fail(E)
+
+pub type FeedProgress: key = Consumed(u64) | Stopped(u64)
+
+pub type FeedError[E] = Decode(SseError, u64) | Callback(E, u64)
+
+pub type Event: send {
+    event_type: String,
+    data: String,
+    last_event_id: String,
+}
+
+pub fn buffer(size: u64) -> EventBuf {
+    let data: Bytes = list.with_capacity(size)
+    EventBuf(data: take data)
+}
+
+pub fn as_bytes(out: EventBuf) -> View[Bytes] in out noalloc {
+    view out.data
+}
+
+pub fn into_bytes(take out: EventBuf) -> Bytes noalloc {
+    let EventBuf(data: take data) = take out
+    take data
+}
+
+fn valid_field(value: String, id_field: bool) -> bool noalloc {
+    for c in string.as_bytes(value) {
+        if c == b'\r' || c == b'\n' || (id_field && c == 0) {
+            return false
+        }
+    }
+    true
+}
+
+fn next_line_bounds(raw: Bytes, from: u64) -> (u64, u64) noalloc {
+    let n = list.len(raw)
+    let Some(end) = list.find_byte2(raw, from, n, b'\r', b'\n') else {
+        return (n, n)
+    }
+    if raw[end] == b'\r' && end + 1 < n && raw[end + 1] == b'\n' {
+        (end, end + 2)
+    } else {
+        (end, end + 1)
+    }
+}
+
+fn size_for_lines(raw: Bytes, prefix: u64) -> u64 noalloc {
+    let n = list.len(raw)
+    let mut start: u64 = 0
+    let mut needed: u64 = 0
+    loop {
+        let (end, next) = next_line_bounds(raw, start)
+        needed = int.saturating_add(needed, int.saturating_add(end - start, prefix + 1))
+        if end == n {
+            return needed
+        }
+        start = next
+    }
+}
+
+fn push_line(mut data: Bytes, prefix: String, value: Bytes) {
+    list.append(mut data, string.as_bytes(prefix))
+    list.append(mut data, value)
+    let _ = list.push(mut data, b'\n')
+}
+
+fn push_lines(mut data: Bytes, prefix: String, raw: Bytes) {
+    let n = list.len(raw)
+    let mut start: u64 = 0
+    loop {
+        let (end, next) = next_line_bounds(raw, start)
+        push_line(mut data, prefix, list.slice(raw, start, end))
+        if end == n {
+            return
+        }
+        start = next
+    }
+}
+
+fn spare(out: EventBuf) -> u64 noalloc {
+    list.capacity(out.data) - list.len(out.data)
+}
+
+/// Encodes one SSE event into `out`, splitting `data` on CR, LF, and CRLF into
+/// separate `data: ` lines so payload newlines can never inject synthetic fields.
+/// Rejects CR/LF in `name`, CR/LF/NUL in `id`, non-UTF-8 `data`, and writes
+/// that would exceed `out`'s fixed capacity (leaving `out` unchanged on error).
+pub fn event(
+    mut out: EventBuf,
+    name: Option[String],
+    id: Option[String],
+    data: Bytes,
+) -> Result[(), SseError] {
+    let mut size = int.saturating_add(size_for_lines(data, 6), 1)
+    if let Some(value) = name {
+        if !valid_field(value, false) {
+            return Error(Field)
+        }
+        size = int.saturating_add(size, int.saturating_add(string.byte_len(value), 8))
+    }
+    if let Some(value) = id {
+        if !valid_field(value, true) {
+            return Error(Field)
+        }
+        size = int.saturating_add(size, int.saturating_add(string.byte_len(value), 5))
+    }
+    if !string.is_utf8(data) {
+        return Error(Utf8)
+    }
+    if size > spare(out) {
+        return Error(TooLarge)
+    }
+    if let Some(value) = name {
+        push_line(mut out.data, "event: ", string.as_bytes(value))
+    }
+    if let Some(value) = id {
+        push_line(mut out.data, "id: ", string.as_bytes(value))
+    }
+    push_lines(mut out.data, "data: ", data)
+    let _ = list.push(mut out.data, b'\n')
+    Ok(())
+}
+
+/// Encodes one SSE comment block into `out`, splitting multi-line comments
+/// safely across CR/LF/CRLF so comments can never inject event fields.
+pub fn comment(mut out: EventBuf, text: String) -> Result[(), SseError] {
+    let prefix = if text == "" {
+        ":"
+    } else {
+        ": "
+    }
+    let raw = string.as_bytes(text)
+    if int.saturating_add(size_for_lines(raw, string.byte_len(prefix)), 1) > spare(out) {
+        return Error(TooLarge)
+    }
+    push_lines(mut out.data, prefix, raw)
+    let _ = list.push(mut out.data, b'\n')
+    Ok(())
+}
+
+/// Encodes one `retry: <ms>\n\n` directive into `out`.
+pub fn retry(mut out: EventBuf, milliseconds: u64) -> Result[(), SseError] {
+    let mut digits: Inline[u8, 64] = [0; 64]
+    let start = int.radix_digits(milliseconds, 10, mut digits)
+    if 9 + (64 - start) > spare(out) {
+        return Error(TooLarge)
+    }
+    list.append(mut out.data, string.as_bytes("retry: "))
+    for i in start .. 64 {
+        let _ = list.push(mut out.data, digits[i])
+    }
+    list.append(mut out.data, string.as_bytes("\n\n"))
+    Ok(())
+}
+
+/// Convenience helper encoding a single SSE event directly into a `String`.
+pub fn encode_event(
+    name: Option[String],
+    id: Option[String],
+    data: String,
+) -> Result[String, SseError] {
+    let raw = string.as_bytes(data)
+    let mut needed = int.saturating_add(size_for_lines(raw, 6), 1)
+    if let Some(value) = name {
+        needed = int.saturating_add(needed, int.saturating_add(string.byte_len(value), 8))
+    }
+    if let Some(value) = id {
+        needed = int.saturating_add(needed, int.saturating_add(string.byte_len(value), 5))
+    }
+    let mut buf = buffer(needed)
+    event(mut buf, name, id, raw)?
+    let out = into_bytes(take buf)
+    Ok(result.unwrap(string.from_utf8(take out)))
+}
+
+pub opaque type Decoder: send {
+    max_bytes: u64,
+    line: Bytes,
+    data: Bytes,
+    name: Bytes,
+    pending_id: Bytes,
+    last_id: Bytes,
+    id_changed: bool,
+    retry: Option[u64],
+    first_line: bool,
+    skip_lf: bool,
+    stopped: bool,
+}
+
+/// Creates a streaming SSE decoder. Each internal buffer (`line`, `data`,
+/// `event`, `id`) is bounded to `max_bytes`.
+pub fn decoder(max_bytes: u64) -> Decoder noalloc {
+    Decoder(
+        max_bytes: max_bytes,
+        line: list.new(),
+        data: list.new(),
+        name: list.new(),
+        pending_id: list.new(),
+        last_id: list.new(),
+        id_changed: false,
+        retry: None,
+        first_line: true,
+        skip_lf: false,
+        stopped: false,
+    )
+}
+
+pub fn last_event_id(d: Decoder) -> View[Bytes] in d noalloc {
+    view d.last_id
+}
+
+pub fn retry_ms(d: Decoder) -> Option[u64] noalloc {
+    d.retry
+}
+
+fn bounded_append(mut out: Bytes, raw: Bytes, max: u64) -> Result[(), SseError] {
+    if list.len(raw) > max - list.len(out) {
+        return Error(TooLarge)
+    }
+    list.append(mut out, raw)
+    Ok(())
+}
+
+// ASCII separators cannot be part of a UTF-8 continuation. Decode complete
+// field values, using one U+FFFD replacement per invalid UTF-8 sequence.
+fn append_utf8(mut out: Bytes, raw: Bytes, max: u64) -> Result[(), SseError] {
+    let n = list.len(raw)
+    let mut start: u64 = 0
+    while start < n {
+        let rest = list.slice(raw, start, n)
+        match string.validate_utf8(rest) {
+            Ok(()) => return bounded_append(mut out, rest, max),
+            Error(e) => {
+                bounded_append(mut out, list.slice(rest, 0, e.valid_up_to), max)?
+                bounded_append(mut out, string.as_bytes("\u{fffd}"), max)?
+                match e.error_len {
+                    Some(width) => {
+                        start += e.valid_up_to + width
+                    },
+                    None => return Ok(()),
+                }
+            },
+        }
+    }
+    Ok(())
+}
+
+fn retry_digits(value: Bytes) -> Option[u64] noalloc {
+    if list.len(value) == 0 {
+        return None
+    }
+    for c in value {
+        if !int.is_ascii_digit(c) {
+            return None
+        }
+    }
+    match int.parse_decimal_span(value, 0, list.len(value), 18446744073709551615) {
+        Ok(n) => Some(n),
+        Error(_) => None,
+    }
+}
+
+fn dispatch[E](
+    mut d: Decoder,
+    on_event: scoped fn(Bytes, Bytes, Bytes) -> FeedControl[E],
+) -> FeedControl[E] {
+    if d.id_changed {
+        let next = replace(mut d.pending_id, list.new())
+        d.pending_id = replace(mut d.last_id, take next)
+        list.clear(mut d.pending_id)
+        d.id_changed = false
+    }
+    let control = if list.len(d.data) != 0 {
+        let name = if list.len(d.name) == 0 {
+            string.as_bytes("message")
+        } else {
+            view d.name
+        }
+        let control = on_event(name, list.slice(d.data, 0, list.len(d.data) - 1), d.last_id)
+        list.clear(mut d.data)
+        take control
+    } else {
+        Continue
+    }
+    list.clear(mut d.name)
+    take control
+}
+
+// WHATWG HTML §9.2.6, "Interpreting an event stream". Field names are case-sensitive.
+fn decode_line[E](
+    mut d: Decoder,
+    on_event: scoped fn(Bytes, Bytes, Bytes) -> FeedControl[E],
+) -> Result[FeedControl[E], SseError] {
+    let end = list.len(d.line)
+    let mut start: u64 = 0
+    if d.first_line {
+        if end >= 3 && d.line[0] == 0xef && d.line[1] == 0xbb && d.line[2] == 0xbf {
+            start = 3
+        }
+        d.first_line = false
+    }
+    if start == end {
+        return Ok(dispatch(mut d, on_event))
+    }
+    let colon = match list.find_byte(d.line, start, end, b':') {
+        Some(at) => at,
+        None => end,
+    }
+    let mut at = colon
+    if at < end {
+        at += 1
+        if at < end && d.line[at] == b' ' {
+            at += 1
+        }
+    }
+    let name = list.slice(d.line, start, colon)
+    let value = list.slice(d.line, at, end)
+    if name == string.as_bytes("data") {
+        append_utf8(mut d.data, value, d.max_bytes)?
+        bounded_append(mut d.data, string.as_bytes("\n"), d.max_bytes)?
+    } else if name == string.as_bytes("event") {
+        list.clear(mut d.name)
+        append_utf8(mut d.name, value, d.max_bytes)?
+    } else if name == string.as_bytes("id")
+        && list.find_byte(value, 0, list.len(value), 0) == None {
+        list.clear(mut d.pending_id)
+        append_utf8(mut d.pending_id, value, d.max_bytes)?
+        d.id_changed = true
+    } else if name == string.as_bytes("retry") {
+        if let Some(n) = retry_digits(value) {
+            d.retry = Some(n)
+        }
+    }
+    Ok(Continue)
+}
+
+/// Feeds an arbitrary chunk of bytes into `d`, invoking `on_event(name, data, id)`
+/// for each complete event block until `input` is exhausted or `on_event` returns
+/// `Stop` or `Fail`. Every outcome reports the exact number of bytes consumed.
+pub fn feed[E](
+    mut d: Decoder,
+    input: Bytes,
+    on_event: scoped fn(Bytes, Bytes, Bytes) -> FeedControl[E],
+) -> Result[FeedProgress, FeedError[E]] {
+    if d.stopped {
+        return Error(Decode(TooLarge, 0))
+    }
+    let end = list.len(input)
+    let mut consumed: u64 = 0
+    while consumed < end {
+        let c = input[consumed]
+        if d.skip_lf {
+            d.skip_lf = false
+            if c == b'\n' {
+                consumed += 1
+                continue
+            }
+        }
+        if c == b'\r' || c == b'\n' {
+            consumed += 1
+            d.skip_lf = c == b'\r' && consumed == end
+            if c == b'\r' && consumed < end && input[consumed] == b'\n' {
+                consumed += 1
+            }
+            let control = match decode_line(mut d, on_event) {
+                Ok(take control) => take control,
+                Error(e) => {
+                    d.stopped = true
+                    return Error(Decode(e, consumed))
+                },
+            }
+            list.clear(mut d.line)
+            match control {
+                Continue => {},
+                Stop => return Ok(Stopped(consumed)),
+                Fail(take e) => return Error(Callback(take e, consumed)),
+            }
+        } else {
+            if list.len(d.line) == d.max_bytes {
+                d.stopped = true
+                return Error(Decode(TooLarge, consumed))
+            }
+            let _ = list.push(mut d.line, c)
+            consumed += 1
+        }
+    }
+    Ok(Consumed(consumed))
+}
+
+/// Discards an unfinished event at EOF. Committed reconnect state (`last_event_id`
+/// and `retry_ms`) survives.
+pub fn finish(mut d: Decoder) {
+    list.clear(mut d.line)
+    list.clear(mut d.data)
+    list.clear(mut d.name)
+    list.clear(mut d.pending_id)
+    d.id_changed = false
+    d.stopped = true
+}
+
+/// Convenience helper decoding a complete byte buffer into owned `Event`s.
+pub fn decode_all(input: Bytes, max_bytes: u64) -> Result[List[Event], SseError] {
+    let mut d = decoder(max_bytes)
+    let mut events: List[Event] = list.new()
+    match feed(
+        mut d,
+        input,
+        fn(name: Bytes, data: Bytes, id: Bytes) -> FeedControl[()] {
+            let et = result.unwrap(string.from_utf8(clone(name)))
+            let da = result.unwrap(string.from_utf8(clone(data)))
+            let lid = result.unwrap(string.from_utf8(clone(id)))
+            list.push(
+                mut events,
+                Event(event_type: take et, data: take da, last_event_id: take lid),
+            )
+            Continue
+        },
+    ) {
+        Ok(_) => {
+            finish(mut d)
+            Ok(take events)
+        },
+        Error(Decode(e, _)) => Error(e),
+        Error(Callback(_, _)) => Ok(take events),
+    }
+}
+
+/// What a streamed response's head adds for an event stream: whether its fields
+/// declare `text/event-stream`, and whether default `Cache-Control: no-store`
+/// and `X-Accel-Buffering: no` headers should be emitted when absent.
+pub type HeadDefaults: key {
+    event_stream: bool,
+    cache_control_default: bool,
+    accel_buffering_default: bool,
+}
+
+fn equal_ascii_ci(a: Bytes, b: Bytes) -> bool noalloc {
+    let n = list.len(a)
+    if n != list.len(b) {
+        return false
+    }
+    for i in 0u64 .. n {
+        if int.to_ascii_lower(a[i]) != int.to_ascii_lower(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn is_event_stream_media(value: Bytes) -> bool noalloc {
+    let media = string.as_bytes("text/event-stream")
+    let n = list.len(media)
+    if list.len(value) < n || !equal_ascii_ci(list.slice(value, 0, n), media) {
+        return false
+    }
+    let mut at = n
+    while at < list.len(value) && (value[at] == b' ' || value[at] == b'\t') {
+        at += 1
+    }
+    at == list.len(value) || value[at] == b';'
+}
+
+pub fn head_defaults(fields: List[(Bytes, Bytes)]) -> HeadDefaults noalloc {
+    let mut sse = false
+    let mut cache_control = false
+    let mut accel_buffering = false
+    for (name, value) in fields {
+        match list.len(name) {
+            12 => if equal_ascii_ci(name, string.as_bytes("content-type")) {
+                sse = sse || is_event_stream_media(value)
+            },
+            13 => if equal_ascii_ci(name, string.as_bytes("cache-control")) {
+                cache_control = true
+            },
+            17 => if equal_ascii_ci(name, string.as_bytes("x-accel-buffering")) {
+                accel_buffering = true
+            },
+            _ => {},
+        }
+    }
+    HeadDefaults(
+        event_stream: sse,
+        cache_control_default: sse && !cache_control,
+        accel_buffering_default: sse && !accel_buffering,
+    )
+}

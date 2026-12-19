@@ -1,0 +1,251 @@
+// Fetch CORS policy evaluation laws.
+
+fn find_header(headers: List[(String, String)], name: String) -> Option[String] {
+    for i in 0u64 .. list.len(headers) {
+        if headers[i].0 == name {
+            return Some(string.from(headers[i].1))
+        }
+    }
+    None
+}
+
+@test
+pub fn cors_rejects_wildcard_with_credentials() -> Result[(), String] {
+    let mut p1 = cors.permissive()
+    p1.allow_credentials = true
+    match cors.validate_policy(p1) {
+        Error(WildcardWithCredentials) => {},
+        _ => return Error("AnyOrigin + allow_credentials must fail"),
+    }
+    let req = cors.Request(
+        method: string.from("GET"),
+        origin: Some(string.from("https://app.example")),
+        access_control_request_method: None,
+        access_control_request_headers: None,
+    )
+    match cors.evaluate(p1, req) {
+        Error(WildcardWithCredentials) => {},
+        _ => return Error("evaluate must also reject wildcard + credentials"),
+    }
+
+    // ExactOrigins containing "*" with credentials must also fail.
+    let mut p2 = cors.strict(["*"], ["GET"], [])
+    p2.allow_credentials = true
+    match cors.validate_policy(p2) {
+        Error(WildcardWithCredentials) => {},
+        _ => return Error("ExactOrigins(['*']) + credentials must fail"),
+    }
+
+    // exposed_headers containing "*" with credentials must fail.
+    let mut p3 = cors.strict(["https://app.example"], ["GET"], [])
+    p3.allow_credentials = true
+    list.push(mut p3.exposed_headers, string.from("*"))
+    match cors.validate_policy(p3) {
+        Error(WildcardWithCredentials) => {},
+        _ => return Error("exposed_headers(['*']) + credentials must fail"),
+    }
+
+    // Malformed origin / method / header rejected.
+    let bad_orig = cors.strict(["https://a.example\r\nX-Inject: 1"], ["GET"], [])
+    match cors.validate_policy(bad_orig) {
+        Error(InvalidOrigin(0)) => {},
+        _ => return Error("CRLF in configured origin must fail"),
+    }
+    let bad_meth = cors.strict(["https://a.example"], ["GET POST"], [])
+    match cors.validate_policy(bad_meth) {
+        Error(InvalidMethod(0)) => {},
+        _ => return Error("space in configured method must fail"),
+    }
+    let bad_hdr = cors.strict(["https://a.example"], ["GET"], ["Bad:Header"])
+    match cors.validate_policy(bad_hdr) {
+        Error(InvalidHeaderName(0)) => {},
+        _ => return Error("colon in configured header must fail"),
+    }
+    Ok(())
+}
+
+@test
+pub fn cors_not_cors_and_wildcard_simple_preflight() -> Result[(), String] {
+    let mut p = cors.permissive()
+    p.max_age_secs = Some(600)
+
+    // No Origin header -> NotCors.
+    let no_origin = cors.Request(
+        method: string.from("GET"),
+        origin: None,
+        access_control_request_method: None,
+        access_control_request_headers: None,
+    )
+    match cors.evaluate(p, no_origin) {
+        Ok(NotCors) => {},
+        _ => return Error("request without Origin should be NotCors"),
+    }
+    if cors.vary_header(p) != None {
+        return Error("wildcard policy vary_header should be None")
+    }
+
+    // Wildcard simple request.
+    let simple = cors.Request(
+        method: string.from("GET"),
+        origin: Some(string.from("https://client.example")),
+        access_control_request_method: None,
+        access_control_request_headers: None,
+    )
+    let Ok(SimpleAllowed(headers: sh)) = cors.evaluate(p, simple) else {
+        return Error("expected SimpleAllowed for wildcard policy")
+    }
+    if find_header(sh, "Access-Control-Allow-Origin") != Some(string.from("*"))
+        || find_header(sh, "Vary") != None {
+        return Error("wildcard simple headers mismatch")
+    }
+
+    // OPTIONS without Access-Control-Request-Method is NOT a preflight.
+    let opt_not_preflight = cors.Request(
+        method: string.from("OPTIONS"),
+        origin: Some(string.from("https://client.example")),
+        access_control_request_method: None,
+        access_control_request_headers: None,
+    )
+    if cors.is_preflight(opt_not_preflight) {
+        return Error("OPTIONS without ACRM is not a CORS preflight")
+    }
+    match cors.evaluate(p, opt_not_preflight) {
+        Ok(SimpleAllowed(headers: _)) => {},
+        _ => return Error("OPTIONS without ACRM should evaluate as simple CORS"),
+    }
+
+    // Wildcard preflight request.
+    let preflight = cors.Request(
+        method: string.from("OPTIONS"),
+        origin: Some(string.from("https://client.example")),
+        access_control_request_method: Some(string.from("DELETE")),
+        access_control_request_headers: Some(string.from("X-Custom, Content-Type")),
+    )
+    if !cors.is_preflight(preflight) {
+        return Error("expected preflight detection")
+    }
+    let Ok(PreflightAllowed(headers: ph)) = cors.evaluate(p, preflight) else {
+        return Error("expected PreflightAllowed for wildcard policy")
+    }
+    if find_header(ph, "Access-Control-Allow-Origin") != Some(string.from("*"))
+        || find_header(ph, "Access-Control-Allow-Headers") != Some(string.from("*"))
+        || find_header(ph, "Access-Control-Max-Age") != Some(string.from("600"))
+        || find_header(ph, "Vary")
+            != Some(string.from(
+                "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+            )) {
+        return Error("wildcard preflight response headers mismatch")
+    }
+    Ok(())
+}
+
+@test
+pub fn cors_strict_allowlist_credentials_and_vary() -> Result[(), String] {
+    let mut p = cors.strict(
+        ["https://app.example", "https://admin.example"],
+        ["GET", "POST", "PUT"],
+        ["Authorization", "Content-Type", "X-Request-Id"],
+    )
+    p.allow_credentials = true
+    list.push(mut p.exposed_headers, string.from("ETag"))
+    list.push(mut p.exposed_headers, string.from("X-Total-Count"))
+    p.max_age_secs = Some(3600)
+
+    if cors.vary_header(p) != Some(string.from("Origin")) {
+        return Error("allowlist policy must report Vary: Origin")
+    }
+
+    // Allowed simple request emits exact origin, credentials, expose headers, and Vary: Origin.
+    let ok_simple = cors.Request(
+        method: string.from("POST"),
+        origin: Some(string.from("https://app.example")),
+        access_control_request_method: None,
+        access_control_request_headers: None,
+    )
+    let Ok(SimpleAllowed(headers: sh)) = cors.evaluate(p, ok_simple) else {
+        return Error("expected SimpleAllowed for allowlisted origin")
+    }
+    if find_header(sh, "Access-Control-Allow-Origin") != Some(string.from("https://app.example"))
+        || find_header(sh, "Access-Control-Allow-Credentials") != Some(string.from("true"))
+        || find_header(sh, "Access-Control-Expose-Headers")
+            != Some(string.from("ETag, X-Total-Count"))
+        || find_header(sh, "Vary") != Some(string.from("Origin")) {
+        return Error("strict simple CORS headers mismatch")
+    }
+
+    // Disallowed origin (including "null" and case mismatch) rejected with Vary: Origin.
+    let bad_origins: Inline[String, 3] = ["https://evil.example", "null", "https://APP.example"]
+    for orig in bad_origins {
+        let req = cors.Request(
+            method: string.from("GET"),
+            origin: Some(string.from(orig)),
+            access_control_request_method: None,
+            access_control_request_headers: None,
+        )
+        match cors.evaluate(p, req) {
+            Ok(SimpleRejected(reason: OriginNotAllowed, vary: v)) if v == "Origin" => {},
+            _ => return Error("disallowed origin must return SimpleRejected with Vary: Origin"),
+        }
+    }
+
+    // Allowed preflight with case-insensitive header matching.
+    let ok_pre = cors.Request(
+        method: string.from("OPTIONS"),
+        origin: Some(string.from("https://admin.example")),
+        access_control_request_method: Some(string.from("PUT")),
+        access_control_request_headers: Some(string.from("authorization, content-type")),
+    )
+    let Ok(PreflightAllowed(headers: ph)) = cors.evaluate(p, ok_pre) else {
+        return Error("expected PreflightAllowed for valid preflight")
+    }
+    if find_header(ph, "Access-Control-Allow-Origin") != Some(string.from("https://admin.example"))
+        || find_header(ph, "Access-Control-Allow-Credentials") != Some(string.from("true"))
+        || find_header(ph, "Access-Control-Allow-Methods") != Some(string.from("GET, POST, PUT"))
+        || find_header(ph, "Access-Control-Allow-Headers")
+            != Some(string.from("Authorization, Content-Type, X-Request-Id"))
+        || find_header(ph, "Access-Control-Max-Age") != Some(string.from("3600")) {
+        return Error("strict preflight headers mismatch")
+    }
+
+    // Preflight method rejected (DELETE not in policy, lowercase put not in policy).
+    let bad_m = cors.Request(
+        method: string.from("OPTIONS"),
+        origin: Some(string.from("https://app.example")),
+        access_control_request_method: Some(string.from("DELETE")),
+        access_control_request_headers: None,
+    )
+    match cors.evaluate(p, bad_m) {
+        Ok(PreflightRejected(reason: MethodNotAllowed, vary: _)) => {},
+        _ => return Error("disallowed preflight method must be rejected"),
+    }
+
+    // Preflight header rejected.
+    let bad_h = cors.Request(
+        method: string.from("OPTIONS"),
+        origin: Some(string.from("https://app.example")),
+        access_control_request_method: Some(string.from("PUT")),
+        access_control_request_headers: Some(string.from("Authorization, X-Forbidden")),
+    )
+    match cors.evaluate(p, bad_h) {
+        Ok(PreflightRejected(reason: HeaderNotAllowed, vary: _)) => {},
+        _ => return Error("disallowed preflight header must be rejected"),
+    }
+
+    // Credentials + allow_any_header echoes requested headers rather than emitting '*'.
+    let mut p_echo = cors.strict(["https://app.example"], ["POST"], [])
+    p_echo.allow_credentials = true
+    p_echo.allow_any_header = true
+    let echo_req = cors.Request(
+        method: string.from("OPTIONS"),
+        origin: Some(string.from("https://app.example")),
+        access_control_request_method: Some(string.from("POST")),
+        access_control_request_headers: Some(string.from("X-Trace, X-Custom")),
+    )
+    let Ok(PreflightAllowed(headers: eh)) = cors.evaluate(p_echo, echo_req) else {
+        return Error("expected PreflightAllowed for credentialed allow_any_header")
+    }
+    if find_header(eh, "Access-Control-Allow-Headers") != Some(string.from("X-Trace, X-Custom")) {
+        return Error("credentialed allow_any_header must echo requested headers, never '*'")
+    }
+    Ok(())
+}

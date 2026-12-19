@@ -1,0 +1,273 @@
+//! RFC 9110 §8.8.3 & §13.1 ETag parsing, formatting, strong/weak comparison,
+//! and `If-Match` / `If-None-Match` precondition evaluation.
+//!
+//! Zero-authority, pure Hirsel implementation enforcing strict case-sensitive
+//! `W/` weak indicator and RFC 9110 `etagc` character grammar.
+
+pub type Error: key = Invalid(u64) | TooMany
+
+pub type ETag: key + send {
+    weak: bool,
+    tag: Bytes,
+}
+
+pub type TagList: send = AnyTag | Tags(List[ETag])
+
+pub type PreconditionOutcome: key = Proceed | NotModified | PreconditionFailed
+
+/// RFC 9110 §8.8.3 etagc: %x21 / %x23-7E / %x80-FF (VCHAR except DQUOTE, plus obs-text).
+fn is_etagc(b: u8) -> bool noalloc {
+    b == 0x21 || (b >= 0x23 && b <= 0x7e) || b >= 0x80
+}
+
+fn validate_opaque_bytes(b: Bytes) -> Result[(), Error] noalloc {
+    for i in 0u64 .. list.len(b) {
+        if !is_etagc(b[i]) {
+            return Error(Invalid(i))
+        }
+    }
+    Ok(())
+}
+
+/// Constructs a strong ETag (`"tag"`) from an opaque tag string.
+pub fn strong(tag: String) -> Result[ETag, Error] {
+    strong_bytes(string.as_bytes(tag))
+}
+
+/// Constructs a weak ETag (`W/"tag"`) from an opaque tag string.
+pub fn weak(tag: String) -> Result[ETag, Error] {
+    weak_bytes(string.as_bytes(tag))
+}
+
+/// Constructs a strong ETag from opaque tag bytes.
+pub fn strong_bytes(tag: Bytes) -> Result[ETag, Error] {
+    validate_opaque_bytes(tag)?
+    Ok(ETag(weak: false, tag: clone(tag)))
+}
+
+/// Constructs a weak ETag from opaque tag bytes.
+pub fn weak_bytes(tag: Bytes) -> Result[ETag, Error] {
+    validate_opaque_bytes(tag)?
+    Ok(ETag(weak: true, tag: clone(tag)))
+}
+
+fn skip_ows(data: Bytes, start: u64, end: u64) -> u64 noalloc {
+    let mut i = start
+    while i < end && (data[i] == b' ' || data[i] == 9) {
+        i += 1
+    }
+    i
+}
+
+fn trim_ows_end(data: Bytes, start: u64, end: u64) -> u64 noalloc {
+    let mut hi = end
+    while hi > start && (data[hi - 1] == b' ' || data[hi - 1] == 9) {
+        hi -= 1
+    }
+    hi
+}
+
+// Scans one entity-tag starting at `start` (after OWS), returning (ETag, next_index).
+fn scan_etag(data: Bytes, start: u64, end: u64) -> Result[(ETag, u64), Error] {
+    let mut at = start
+    let mut is_weak = false
+    if at + 2 <= end && data[at] == b'W' && data[at + 1] == b'/' {
+        is_weak = true
+        at += 2
+    }
+    if at >= end || data[at] != b'"' {
+        return Error(Invalid(at))
+    }
+    let content_start = at + 1
+    at = content_start
+    while at < end {
+        let c = data[at]
+        if c == b'"' {
+            let tag_bytes = clone(list.slice(data, content_start, at))
+            return Ok((ETag(weak: is_weak, tag: take tag_bytes), at + 1))
+        }
+        if !is_etagc(c) {
+            return Error(Invalid(at))
+        }
+        at += 1
+    }
+    Error(Invalid(end))
+}
+
+/// Parses a single RFC 9110 `entity-tag` (`"abc"` or `W/"abc"`).
+/// Surrounding ASCII OWS is trimmed; trailing garbage or lowercase `w/` fails.
+pub fn parse(input: Bytes) -> Result[ETag, Error] {
+    let end = trim_ows_end(input, 0, list.len(input))
+    let start = skip_ows(input, 0, end)
+    if start >= end {
+        return Error(Invalid(start))
+    }
+    let (tag, next) = scan_etag(input, start, end)?
+    if next != end {
+        return Error(Invalid(next))
+    }
+    Ok(take tag)
+}
+
+/// Appends the canonical wire format (`"abc"` or `W/"abc"`) of `tag` to `out`.
+pub fn write(mut out: Bytes, tag: ETag) {
+    let extra: u64 = if tag.weak {
+        4
+    } else {
+        2
+    }
+    list.reserve(mut out, list.len(tag.tag) + extra)
+    if tag.weak {
+        let _ = list.push(mut out, b'W')
+        let _ = list.push(mut out, b'/')
+    }
+    let _ = list.push(mut out, b'"')
+    list.append(mut out, tag.tag)
+    let _ = list.push(mut out, b'"')
+}
+
+/// Formats `tag` into wire bytes (`"abc"` or `W/"abc"`).
+pub fn format_bytes(tag: ETag) -> Bytes {
+    let mut out: Bytes = list.new()
+    write(mut out, tag)
+    take out
+}
+
+/// Formats `tag` into a UTF-8 `String` (returns `Invalid(0)` if `obs-text` bytes
+/// are not valid UTF-8).
+pub fn format(tag: ETag) -> Result[String, Error] {
+    let raw = format_bytes(tag)
+    match string.from_utf8(take raw) {
+        Ok(take s) => Ok(take s),
+        Error(_) => Error(Invalid(0)),
+    }
+}
+
+/// RFC 9110 §8.8.3.2 strong comparison: both tags must be strong and have
+/// byte-identical opaque tags.
+pub fn strong_eq(a: ETag, b: ETag) -> bool noalloc {
+    !a.weak && !b.weak && a.tag == b.tag
+}
+
+/// RFC 9110 §8.8.3.2 weak comparison: opaque tags are byte-identical regardless
+/// of weakness flags.
+pub fn weak_eq(a: ETag, b: ETag) -> bool noalloc {
+    a.tag == b.tag
+}
+
+/// Parses an RFC 9110 `If-Match` or `If-None-Match` field value (`"*"` or a
+/// comma-separated `#entity-tag` list with at least one valid entity-tag).
+pub fn parse_list(input: Bytes, max_tags: u64) -> Result[TagList, Error] {
+    let end = trim_ows_end(input, 0, list.len(input))
+    let mut at = skip_ows(input, 0, end)
+    if at >= end {
+        return Error(Invalid(at))
+    }
+    if at + 1 == end && input[at] == b'*' {
+        return Ok(AnyTag)
+    }
+    let mut tags: List[ETag] = list.new()
+    while at < end {
+        at = skip_ows(input, at, end)
+        if at >= end {
+            break
+        }
+        if input[at] == b',' {
+            at += 1
+            continue
+        }
+        if list.len(tags) == max_tags {
+            return Error(TooMany)
+        }
+        let (tag, next) = scan_etag(input, at, end)?
+        list.push(mut tags, take tag)
+        at = skip_ows(input, next, end)
+        if at < end {
+            if input[at] != b',' {
+                return Error(Invalid(at))
+            }
+            at += 1
+        }
+    }
+    if list.len(tags) == 0 {
+        return Error(Invalid(0))
+    }
+    Ok(Tags(take tags))
+}
+
+/// Evaluates an `If-Match` precondition (RFC 9110 §13.1.1) using **strong**
+/// comparison. Returns `Ok(true)` if the precondition holds (proceed), or
+/// `Ok(false)` if it fails (`412 Precondition Failed`).
+pub fn check_if_match(header: Bytes, current: Option[ETag], max_tags: u64) -> Result[bool, Error] {
+    let parsed = parse_list(header, max_tags)?
+    let Some(cur) = current else {
+        return Ok(false)
+    }
+    match parsed {
+        AnyTag => Ok(true),
+        Tags(tags) => {
+            for t in tags {
+                if strong_eq(t, cur) {
+                    return Ok(true)
+                }
+            }
+            Ok(false)
+        },
+    }
+}
+
+/// Evaluates an `If-None-Match` precondition (RFC 9110 §13.1.2) using **weak**
+/// comparison. Returns `Ok(true)` if no tag matched (proceed normally), or
+/// `Ok(false)` if a tag matched (`304 Not Modified` for GET/HEAD, `412` otherwise).
+pub fn check_if_none_match(
+    header: Bytes,
+    current: Option[ETag],
+    max_tags: u64,
+) -> Result[bool, Error] {
+    let parsed = parse_list(header, max_tags)?
+    let Some(cur) = current else {
+        return Ok(true)
+    }
+    match parsed {
+        AnyTag => Ok(false),
+        Tags(tags) => {
+            for t in tags {
+                if weak_eq(t, cur) {
+                    return Ok(false)
+                }
+            }
+            Ok(true)
+        },
+    }
+}
+
+/// Evaluates `If-Match` into a structured `PreconditionOutcome` (`Proceed` or
+/// `PreconditionFailed`).
+pub fn evaluate_if_match(
+    header: Bytes,
+    current: Option[ETag],
+    max_tags: u64,
+) -> Result[PreconditionOutcome, Error] {
+    if check_if_match(header, current, max_tags)? {
+        Ok(Proceed)
+    } else {
+        Ok(PreconditionFailed)
+    }
+}
+
+/// Evaluates `If-None-Match` into a structured `PreconditionOutcome` (`Proceed`,
+/// `NotModified` for GET/HEAD, or `PreconditionFailed` for unsafe methods).
+pub fn evaluate_if_none_match(
+    header: Bytes,
+    current: Option[ETag],
+    is_get_or_head: bool,
+    max_tags: u64,
+) -> Result[PreconditionOutcome, Error] {
+    if check_if_none_match(header, current, max_tags)? {
+        Ok(Proceed)
+    } else if is_get_or_head {
+        Ok(NotModified)
+    } else {
+        Ok(PreconditionFailed)
+    }
+}

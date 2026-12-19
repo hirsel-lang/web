@@ -1,0 +1,415 @@
+//! Pure Fetch-spec CORS (Cross-Origin Resource Sharing) policy evaluator.
+//!
+//! Zero-authority, pure Hirsel implementation of Fetch CORS policy validation,
+//! preflight (`OPTIONS`) evaluation, simple/actual request header emission,
+//! wildcard-with-credentials rejection, and `Vary` header computation.
+
+pub type OriginPolicy: send = AnyOrigin | ExactOrigins(List[String])
+
+pub type CorsError: key =
+    WildcardWithCredentials
+    | InvalidOrigin(u64)
+    | InvalidMethod(u64)
+    | InvalidHeaderName(u64)
+
+pub type CorsPolicy: send {
+    origins: OriginPolicy,
+    methods: List[String],
+    allowed_headers: List[String],
+    allow_any_header: bool,
+    exposed_headers: List[String],
+    allow_credentials: bool,
+    max_age_secs: Option[u64],
+}
+
+pub type Request: send {
+    method: String,
+    origin: Option[String],
+    access_control_request_method: Option[String],
+    access_control_request_headers: Option[String],
+}
+
+pub type RejectReason: key =
+    OriginNotAllowed
+    | MethodNotAllowed
+    | HeaderNotAllowed
+    | MissingRequestMethod
+
+pub type Decision: send =
+    NotCors
+    | PreflightAllowed(headers: List[(String, String)])
+    | PreflightRejected(reason: RejectReason, vary: String)
+    | SimpleAllowed(headers: List[(String, String)])
+    | SimpleRejected(reason: RejectReason, vary: String)
+
+const VARY_PREFLIGHT: String =
+    "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
+
+fn is_tchar(b: u8) -> bool noalloc {
+    int.is_ascii_alpha(b)
+        || int.is_ascii_digit(b)
+        || b == b'!'
+        || b == b'#'
+        || b == b'$'
+        || b == b'%'
+        || b == b'&'
+        || b == b'\''
+        || b == b'*'
+        || b == b'+'
+        || b == b'-'
+        || b == b'.'
+        || b == b'^'
+        || b == b'_'
+        || b == b'`'
+        || b == b'|'
+        || b == b'~'
+}
+
+fn is_valid_token(b: Bytes) -> bool noalloc {
+    let n = list.len(b)
+    if n == 0 {
+        return false
+    }
+    for i in 0u64 .. n {
+        if !is_tchar(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn is_valid_origin(b: Bytes) -> bool noalloc {
+    let n = list.len(b)
+    if n == 0 {
+        return false
+    }
+    for i in 0u64 .. n {
+        let c = b[i]
+        if c <= 32 || c >= 127 {
+            return false
+        }
+    }
+    true
+}
+
+fn eq_ascii_ci(a: Bytes, b: Bytes) -> bool noalloc {
+    let n = list.len(a)
+    if n != list.len(b) {
+        return false
+    }
+    for i in 0u64 .. n {
+        if int.to_ascii_lower(a[i]) != int.to_ascii_lower(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn trim_ows(b: Bytes, start: u64, end: u64) -> (u64, u64) noalloc {
+    let mut lo = start
+    let mut hi = end
+    while lo < hi && (b[lo] == b' ' || b[lo] == 9) {
+        lo += 1
+    }
+    while hi > lo && (b[hi - 1] == b' ' || b[hi - 1] == 9) {
+        hi -= 1
+    }
+    (lo, hi)
+}
+
+fn join_comma(items: List[String]) -> String {
+    let mut out: String = string.new()
+    string.join(mut out, items, ", ")
+    take out
+}
+
+fn format_u64(n: u64) -> String {
+    let mut out: String = string.new()
+    string.push_uint(mut out, n, 10, 0, '0')
+    take out
+}
+
+/// Builds a permissive non-credentialed CORS policy (`Access-Control-Allow-Origin: *`).
+pub fn permissive() -> CorsPolicy {
+    let mut methods: List[String] = list.with_capacity(6)
+    list.push(mut methods, string.from("GET"))
+    list.push(mut methods, string.from("HEAD"))
+    list.push(mut methods, string.from("POST"))
+    list.push(mut methods, string.from("PUT"))
+    list.push(mut methods, string.from("PATCH"))
+    list.push(mut methods, string.from("DELETE"))
+    CorsPolicy(
+        origins: AnyOrigin,
+        methods: take methods,
+        allowed_headers: list.new(),
+        allow_any_header: true,
+        exposed_headers: list.new(),
+        allow_credentials: false,
+        max_age_secs: None,
+    )
+}
+
+/// Builds a strict allowlist CORS policy with credentials disabled by default.
+pub fn strict(
+    origins: List[String],
+    methods: List[String],
+    allowed_headers: List[String],
+) -> CorsPolicy {
+    let mut origs: List[String] = list.with_capacity(list.len(origins))
+    for o in origins {
+        list.push(mut origs, string.from(o))
+    }
+    let mut meths: List[String] = list.with_capacity(list.len(methods))
+    for m in methods {
+        list.push(mut meths, string.from(m))
+    }
+    let mut hdrs: List[String] = list.with_capacity(list.len(allowed_headers))
+    for h in allowed_headers {
+        list.push(mut hdrs, string.from(h))
+    }
+    CorsPolicy(
+        origins: ExactOrigins(take origs),
+        methods: take meths,
+        allowed_headers: take hdrs,
+        allow_any_header: false,
+        exposed_headers: list.new(),
+        allow_credentials: false,
+        max_age_secs: None,
+    )
+}
+
+/// Validates a `CorsPolicy` against Fetch CORS invariants.
+///
+/// Rejects:
+/// - `AnyOrigin` combined with `allow_credentials: true` (`WildcardWithCredentials`).
+/// - `"*"` in `ExactOrigins` or `exposed_headers` when `allow_credentials: true`.
+/// - Malformed origins (empty, control chars, whitespace) or non-token methods/headers.
+pub fn validate_policy(policy: CorsPolicy) -> Result[(), CorsError] noalloc {
+    match policy.origins {
+        AnyOrigin => {
+            if policy.allow_credentials {
+                return Error(WildcardWithCredentials)
+            }
+        },
+        ExactOrigins(allowed) => {
+            for i in 0u64 .. list.len(allowed) {
+                let raw = string.as_bytes(allowed[i])
+                if !is_valid_origin(raw) {
+                    return Error(InvalidOrigin(i))
+                }
+                if policy.allow_credentials && allowed[i] == "*" {
+                    return Error(WildcardWithCredentials)
+                }
+            }
+        },
+    }
+    for i in 0u64 .. list.len(policy.methods) {
+        if !is_valid_token(string.as_bytes(policy.methods[i])) {
+            return Error(InvalidMethod(i))
+        }
+    }
+    for i in 0u64 .. list.len(policy.allowed_headers) {
+        if !is_valid_token(string.as_bytes(policy.allowed_headers[i])) {
+            return Error(InvalidHeaderName(i))
+        }
+    }
+    for i in 0u64 .. list.len(policy.exposed_headers) {
+        if policy.allow_credentials && policy.exposed_headers[i] == "*" {
+            return Error(WildcardWithCredentials)
+        }
+        if !is_valid_token(string.as_bytes(policy.exposed_headers[i])) {
+            return Error(InvalidHeaderName(i))
+        }
+    }
+    Ok(())
+}
+
+/// Returns whether a request is a Fetch CORS preflight (`OPTIONS` with both
+/// `Origin` and `Access-Control-Request-Method`).
+pub fn is_preflight(req: Request) -> bool noalloc {
+    req.method == "OPTIONS" && req.origin != None && req.access_control_request_method != None
+}
+
+/// Returns the `Vary` header value that responses protected by `policy` should
+/// include even on non-CORS requests (`Some("Origin")` for allowlist policies,
+/// `None` for wildcard `AnyOrigin`).
+pub fn vary_header(policy: CorsPolicy) -> Option[String] {
+    match policy.origins {
+        AnyOrigin => None,
+        ExactOrigins(_) => Some(string.from("Origin")),
+    }
+}
+
+fn origin_allowed(policy: CorsPolicy, origin: String) -> Option[(String, bool)] {
+    match policy.origins {
+        AnyOrigin => Some((string.from("*"), false)),
+        ExactOrigins(allowed) => {
+            for item in allowed {
+                if item == origin {
+                    return Some((string.from(origin), true))
+                }
+            }
+            None
+        },
+    }
+}
+
+fn method_allowed(policy: CorsPolicy, method: String) -> bool noalloc {
+    for item in policy.methods {
+        if item == method {
+            return true
+        }
+    }
+    false
+}
+
+fn header_allowed(policy: CorsPolicy, header: Bytes) -> bool noalloc {
+    if policy.allow_any_header {
+        return true
+    }
+    for item in policy.allowed_headers {
+        if eq_ascii_ci(string.as_bytes(item), header) {
+            return true
+        }
+    }
+    false
+}
+
+fn parse_request_headers(raw: String) -> Result[List[String], CorsError] {
+    let b = string.as_bytes(raw)
+    let n = list.len(b)
+    let mut out: List[String] = list.new()
+    let mut at: u64 = 0
+    while at < n {
+        let end = match list.find_byte(b, at, n, b',') {
+            Some(pos) => pos,
+            None => n,
+        }
+        let (lo, hi) = trim_ows(b, at, end)
+        if lo < hi {
+            let slice = list.slice(b, lo, hi)
+            if !is_valid_token(slice) {
+                return Error(InvalidHeaderName(lo))
+            }
+            let copied = clone(slice)
+            list.push(mut out, result.unwrap(string.from_utf8(take copied)))
+        }
+        at = if end == n {
+            n
+        } else {
+            end + 1
+        }
+    }
+    Ok(take out)
+}
+
+/// Evaluates an incoming HTTP request against `policy` per the Fetch CORS
+/// protocol. Validates `policy` first so invalid policies (such as wildcard
+/// origin with credentials) are always rejected.
+pub fn evaluate(policy: CorsPolicy, req: Request) -> Result[Decision, CorsError] {
+    validate_policy(policy)?
+    let Some(origin) = req.origin else {
+        return Ok(NotCors)
+    }
+    if !is_valid_origin(string.as_bytes(origin)) {
+        return Error(InvalidOrigin(0))
+    }
+    let preflight = is_preflight(req)
+    let Some((emit_origin, vary_origin)) = origin_allowed(policy, origin) else {
+        if preflight {
+            return Ok(PreflightRejected(
+                reason: OriginNotAllowed,
+                vary: string.from(VARY_PREFLIGHT),
+            ))
+        }
+        return Ok(SimpleRejected(reason: OriginNotAllowed, vary: string.from("Origin")))
+    }
+    if !preflight {
+        let mut headers: List[(String, String)] = list.new()
+        list.push(mut headers, (string.from("Access-Control-Allow-Origin"), take emit_origin))
+        if policy.allow_credentials {
+            list.push(
+                mut headers,
+                (string.from("Access-Control-Allow-Credentials"), string.from("true")),
+            )
+        }
+        if list.len(policy.exposed_headers) > 0 {
+            list.push(
+                mut headers,
+                (string.from("Access-Control-Expose-Headers"), join_comma(policy.exposed_headers)),
+            )
+        }
+        if vary_origin {
+            list.push(mut headers, (string.from("Vary"), string.from("Origin")))
+        }
+        return Ok(SimpleAllowed(headers: take headers))
+    }
+    let Some(raw_req_method) = req.access_control_request_method else {
+        return Ok(PreflightRejected(
+            reason: MissingRequestMethod,
+            vary: string.from(VARY_PREFLIGHT),
+        ))
+    }
+    let mb = string.as_bytes(raw_req_method)
+    let (mlo, mhi) = trim_ows(mb, 0, list.len(mb))
+    if mlo == mhi {
+        return Ok(PreflightRejected(
+            reason: MissingRequestMethod,
+            vary: string.from(VARY_PREFLIGHT),
+        ))
+    }
+    let mslice = list.slice(mb, mlo, mhi)
+    if !is_valid_token(mslice) {
+        return Error(InvalidMethod(mlo))
+    }
+    let req_method = result.unwrap(string.from_utf8(clone(mslice)))
+    if !method_allowed(policy, req_method) {
+        return Ok(PreflightRejected(reason: MethodNotAllowed, vary: string.from(VARY_PREFLIGHT)))
+    }
+    let requested_headers = match req.access_control_request_headers {
+        Some(raw_hdrs) => parse_request_headers(raw_hdrs)?,
+        None => list.new(),
+    }
+    for h in requested_headers {
+        if !header_allowed(policy, string.as_bytes(h)) {
+            return Ok(PreflightRejected(
+                reason: HeaderNotAllowed,
+                vary: string.from(VARY_PREFLIGHT),
+            ))
+        }
+    }
+    let mut headers: List[(String, String)] = list.new()
+    list.push(mut headers, (string.from("Access-Control-Allow-Origin"), take emit_origin))
+    if policy.allow_credentials {
+        list.push(
+            mut headers,
+            (string.from("Access-Control-Allow-Credentials"), string.from("true")),
+        )
+    }
+    if list.len(policy.methods) > 0 {
+        list.push(
+            mut headers,
+            (string.from("Access-Control-Allow-Methods"), join_comma(policy.methods)),
+        )
+    }
+    if policy.allow_any_header {
+        if !policy.allow_credentials {
+            list.push(mut headers, (string.from("Access-Control-Allow-Headers"), string.from("*")))
+        } else if list.len(requested_headers) > 0 {
+            list.push(
+                mut headers,
+                (string.from("Access-Control-Allow-Headers"), join_comma(requested_headers)),
+            )
+        }
+    } else if list.len(policy.allowed_headers) > 0 {
+        list.push(
+            mut headers,
+            (string.from("Access-Control-Allow-Headers"), join_comma(policy.allowed_headers)),
+        )
+    }
+    if let Some(secs) = policy.max_age_secs {
+        list.push(mut headers, (string.from("Access-Control-Max-Age"), format_u64(secs)))
+    }
+    list.push(mut headers, (string.from("Vary"), string.from(VARY_PREFLIGHT)))
+    Ok(PreflightAllowed(headers: take headers))
+}

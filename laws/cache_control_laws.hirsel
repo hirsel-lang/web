@@ -1,0 +1,141 @@
+// RFC 9111 §5.2 Cache-Control directive parser and builder laws.
+
+@test
+pub fn cache_control_parse_standard_and_extensions() -> Result[(), String] {
+    let raw =
+        b"Public, max-age=3600, S-MaxAge=\"600\", stale-while-revalidate=30, stale-if-error=86400, immutable, no-transform, must-revalidate, proxy-revalidate, must-understand"
+    let cc = cache_control.parse(raw, 32) ?=> |_| string.from("parse failed")
+    if !cc.is_public
+        || cc.max_age != Some(3600)
+        || cc.s_maxage != Some(600)
+        || cc.stale_while_revalidate != Some(30)
+        || cc.stale_if_error != Some(86400)
+        || !cc.immutable
+        || !cc.no_transform
+        || !cc.must_revalidate
+        || !cc.proxy_revalidate
+        || !cc.must_understand {
+        return Error("standard Cache-Control directives mismatch")
+    }
+
+    // Quoted field-name lists, commas inside quotes, escaped quotes, extensions.
+    let raw2 =
+        b"private=\"Set-Cookie, X-Auth\", no-cache=\"Authorization\", max-stale=120, min-fresh=15, only-if-cached, community=\"UCI, \\\"v2\\\"\", x-flag"
+    let cc2 = cache_control.parse(raw2, 32) ?=> |_| string.from("parse quoted failed")
+    if !cc2.is_private
+        || list.len(cc2.private_fields) != 2
+        || cc2.private_fields[0] != "Set-Cookie"
+        || cc2.private_fields[1] != "X-Auth"
+        || !cc2.no_cache
+        || list.len(cc2.no_cache_fields) != 1
+        || cc2.no_cache_fields[0] != "Authorization"
+        || !cc2.max_stale
+        || cc2.max_stale_secs != Some(120)
+        || cc2.min_fresh != Some(15)
+        || !cc2.only_if_cached
+        || list.len(cc2.extensions) != 2
+        || cc2.extensions[0].name != "community"
+        || cc2.extensions[0].value != Some(string.from("UCI, \"v2\""))
+        || cc2.extensions[1].name != "x-flag"
+        || cc2.extensions[1].value != None {
+        return Error("quoted / extension Cache-Control directives mismatch")
+    }
+
+    // Format and re-parse idempotence.
+    let formatted = cache_control.format(cc2) ?=> |_| string.from("format failed")
+    let reparsed = cache_control.parse(string.as_bytes(formatted), 32)
+        ?=> |_| string.from("reparse failed")
+    let formatted2 = cache_control.format(reparsed) ?=> |_| string.from("reformat failed")
+    if formatted != formatted2 {
+        return Error("Cache-Control format -> parse -> format must be idempotent")
+    }
+    Ok(())
+}
+
+@test
+pub fn cache_control_presets_and_edge_cases() -> Result[(), String] {
+    let ns = cache_control.format(cache_control.no_store_policy())
+        ?=> |_| string.from("no_store format")
+    if ns != "no-store" {
+        return Error("no_store_policy format mismatch")
+    }
+    let imm = cache_control.format(cache_control.immutable_public(31536000))
+        ?=> |_| string.from("immutable format")
+    if imm != "public, max-age=31536000, immutable" {
+        return Error("immutable_public format mismatch")
+    }
+    let priv_reval = cache_control.format(cache_control.private_revalidate())
+        ?=> |_| string.from("private_revalidate format")
+    if priv_reval != "private, no-cache" {
+        return Error("private_revalidate format mismatch")
+    }
+
+    // Bare max-stale (no delta-seconds) and empty list segments.
+    let ms = cache_control.parse(b" , max-stale , , no-store , ", 8)
+        ?=> |_| string.from("bare max-stale failed")
+    if !ms.max_stale || ms.max_stale_secs != None || !ms.no_store {
+        return Error("bare max-stale / empty segments mismatch")
+    }
+
+    // Huge delta-seconds saturates per RFC 9111 §1.2.2.
+    let huge = cache_control.parse(b"max-age=999999999999999999999999999", 8)
+        ?=> |_| string.from("huge max-age failed")
+    if huge.max_age != Some(18446744073709551615) {
+        return Error("overflowing delta-seconds must saturate to u64 max")
+    }
+    Ok(())
+}
+
+@test
+pub fn cache_control_rejects_malformed_inputs() -> Result[(), String] {
+    // Negative, non-digit, or missing delta-seconds rejected.
+    let bad_delta: Inline[
+        String,
+        5,
+    ] = ["max-age=-1", "max-age=abc", "max-age", "s-maxage=12s", "min-fresh=\"\""]
+    for raw in bad_delta {
+        match cache_control.parse(string.as_bytes(raw), 16) {
+            Error(InvalidDeltaSeconds(_)) => {},
+            _ => return Error("invalid delta-seconds must fail with InvalidDeltaSeconds"),
+        }
+    }
+
+    // Unterminated quote, missing value after '=', missing comma separator.
+    let bad_syntax: Inline[
+        String,
+        5,
+    ] = ["private=\"unterminated", "max-age=", "public private", "no-store=\"bad\\\"", "=123"]
+    for raw in bad_syntax {
+        match cache_control.parse(string.as_bytes(raw), 16) {
+            Error(Invalid(_)) => {},
+            _ => return Error("malformed Cache-Control syntax must fail with Invalid"),
+        }
+    }
+
+    // Cap enforcement.
+    match cache_control.parse_directives(b"public, no-store, immutable", 2) {
+        Error(TooMany) => {},
+        _ => return Error("exceeding max_directives must fail with TooMany"),
+    }
+
+    // Serializer rejects CTL injection in extension value and invalid extension names.
+    let mut bad_ext = cache_control.empty()
+    list.push(
+        mut bad_ext.extensions,
+        cache_control.Directive(name: string.from("x-ok"), value: Some(string.from("a\r\nb"))),
+    )
+    match cache_control.format(bad_ext) {
+        Error(Invalid(_)) => {},
+        _ => return Error("CRLF in Cache-Control extension value must be rejected"),
+    }
+    let mut bad_name = cache_control.empty()
+    list.push(
+        mut bad_name.extensions,
+        cache_control.Directive(name: string.from("bad name"), value: None),
+    )
+    match cache_control.format(bad_name) {
+        Error(Invalid(_)) => {},
+        _ => return Error("invalid token in extension name must be rejected"),
+    }
+    Ok(())
+}
