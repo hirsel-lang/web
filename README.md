@@ -38,6 +38,6 @@ Pure-Hirsel, **zero-authority** web-layer HTTP primitives for Hirsel application
 ```bash
 hirsel fmt --check .
 hirsel check . --locked
-hirsel test . --locked --rerun
+hirsel test . --all --locked --rerun
 hirsel audit . --frozen
 ```
