@@ -499,10 +499,27 @@ fn cookie_date(data: Bytes, field: Span) -> Option[std.time.Timestamp] noalloc {
 /// malformed name/value pairs. Recognized attributes are case-insensitive;
 /// unknown attributes and malformed expiry or Max-Age values are ignored.
 pub fn parse_set_cookie(data: Bytes) -> Result[SetCookie, Error] noalloc {
+    set_cookie(data, false)
+}
+
+// A user agent (RFC 6265 §5.2) takes any name before the first `=` and the trimmed rest as
+// the value; only a server-side parse holds them to the §4.1.1 token and cookie-octet grammar.
+fn set_cookie(data: Bytes, agent: bool) -> Result[SetCookie, Error] noalloc {
     check_no_ctl(data)?
     let n = list.len(data)
     let (first, first_next) = next_piece(data, 0)
-    let pair = pair_at(data, first, true)?
+    let pair = if agent {
+        let Some(eq) = list.find_byte(data, first.start, first.end, b'=') else {
+            return Error(Invalid(first.start))
+        }
+        let name = trim_wsp(data, first.start, eq)
+        if span_len(name) == 0 {
+            return Error(Invalid(first.start))
+        }
+        Pair(name: name, value: trim_wsp(data, eq + 1, first.end))
+    } else {
+        pair_at(data, first, true)?
+    }
     let mut result = SetCookie(
         name: pair.name,
         value: pair.value,
@@ -586,7 +603,11 @@ fn ascii_lowercase(s: String) -> String {
 
 /// Parses a `Set-Cookie` field into an owned `Cookie` value.
 pub fn parse_set_cookie_owned(data: Bytes) -> Result[Cookie, Error] {
-    let sc = parse_set_cookie(data)?
+    owned_set_cookie(data, false)
+}
+
+fn owned_set_cookie(data: Bytes, agent: bool) -> Result[Cookie, Error] {
+    let sc = set_cookie(data, agent)?
     let name = span_to_string(data, sc.name)?
     let value = span_to_string(data, sc.value)?
     let domain = match sc.domain {
@@ -1150,7 +1171,7 @@ pub fn jar_store(
     now_unix_secs: i64,
     header_value: Bytes,
 ) -> Result[bool, Error] {
-    let parsed = parse_set_cookie_owned(header_value)?
+    let parsed = owned_set_cookie(header_value, true)?
     let name_bytes = string.as_bytes(parsed.name)
     if starts_with_ascii_ci(name_bytes, string.as_bytes("__host-")) {
         if !is_secure || !parsed.secure || parsed.domain != None {

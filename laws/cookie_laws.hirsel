@@ -545,3 +545,37 @@ pub fn cookie_jar_matching_and_lifecycle() -> Result[(), String] {
     }
     Ok(())
 }
+
+/// RFC 6265 §5: a user agent that receives each http-state parser case's Set-Cookie headers
+/// at http://home.example.org/cookie-parser sends exactly the upstream Cookie header.
+@test
+pub fn http_state_parser_cases_send_the_upstream_cookie_header() -> Result[(), String] {
+    // 2011-01-01, inside the window the suite's Expires dates were written for.
+    let now = 1293840000i64
+    let mut bad = string.new()
+    let mut checked = 0u64
+    for (name, headers, host, path, expected) in http_state_rows() {
+        // §5.3 step 5 rejects public suffixes; the jar carries no public suffix list.
+        if name == "domain0017" {
+            continue
+        }
+        let mut j = cookie.jar()
+        for h in headers {
+            let _ = cookie.jar_store(mut j, "home.example.org", "/cookie-parser", false, now, h)
+        }
+        let got = cookie.jar_cookie_header(j, host, path, false, now)
+        if string.as_bytes(got) != expected {
+            string.push(mut bad, "\(name) ")
+        }
+        checked += 1
+    }
+    if !string.is_empty(bad) {
+        fail("Cookie headers differ: \(bad)")
+    }
+    if checked != 213 {
+        return Error(
+            "http-state 155e45c has 222 parser cases: 8 disabled or optional, 1 public suffix",
+        )
+    }
+    Ok(())
+}

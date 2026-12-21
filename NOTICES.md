@@ -21,6 +21,12 @@ open-source reference suites:
   (BSD-3-Clause): cookie domain/expiry serialization test vectors in
   `laws/cookie_laws.hirsel` and ETag conditional test vectors in
   `laws/etag_laws.hirsel`.
+- [IETF http-state test suite](https://github.com/abarth/http-state/tree/155e45c6168e6de2eb727193010fd12e3c789185/tests/data/parser):
+  the parser cases in `laws/http_state_rows.hirsel` restate each case's
+  `Set-Cookie` fields, result URL and expected `Cookie` header. They are an
+  IETF Contribution under the IETF Trust Legal Provisions and were also
+  distributed under the 3-Clause BSD License as web-platform-tests
+  `cookies/http-state`.
 
 ```text
 Copyright 2009 The Go Authors.

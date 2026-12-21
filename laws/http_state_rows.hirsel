@@ -1,0 +1,1724 @@
+// Restated from abarth/http-state 155e45c6168e6de2eb727193010fd12e3c789185 tests/data/parser; see NOTICES.md.
+pkg fn http_state_rows() -> List[(String, List[Bytes], String, String, Bytes)] {
+    let mut rows: List[(String, List[Bytes], String, String, Bytes)] = list.with_capacity(214)
+    list.push(
+        mut rows,
+        ("0001", [b"foo=bar"], "home.example.org", "/cookie-parser-result", b"foo=bar"),
+    )
+    list.push(
+        mut rows,
+        (
+            "0002",
+            [b"foo=bar; Expires=Fri, 07 Aug 2019 08:04:19 GMT"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "0003",
+            [
+                b"foo=bar; Expires=Fri, 07 Aug 2007 08:04:19 GMT",
+                b"foo2=bar2; Expires=Fri, 07 Aug 2027 08:04:19 GMT",
+            ],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo2=bar2",
+        ),
+    )
+    list.push(mut rows, ("0004", [b"foo"], "home.example.org", "/cookie-parser-result", b""))
+    list.push(
+        mut rows,
+        (
+            "0005",
+            [b"foo=bar; max-age=10000;"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        ("0006", [b"foo=bar; max-age=0;"], "home.example.org", "/cookie-parser-result", b""),
+    )
+    list.push(
+        mut rows,
+        ("0007", [b"foo=bar; version=1;"], "home.example.org", "/cookie-parser-result", b"foo=bar"),
+    )
+    list.push(
+        mut rows,
+        (
+            "0008",
+            [b"foo=bar; version=1000;"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "0009",
+            [b"foo=bar; customvalue=1000;"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        ("0010", [b"foo=bar; secure;"], "home.example.org", "/cookie-parser-result", b""),
+    )
+    list.push(
+        mut rows,
+        (
+            "0011",
+            [b"foo=bar; customvalue=\"1000 or more\";"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "0012",
+            [b"foo=bar; customvalue=\"no trailing semicolon\""],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        ("0013", [b"foo=bar", b"foo=qux"], "home.example.org", "/cookie-parser-result", b"foo=qux"),
+    )
+    list.push(
+        mut rows,
+        (
+            "0014",
+            [b"foo1=bar", b"foo2=qux"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo1=bar; foo2=qux",
+        ),
+    )
+    list.push(
+        mut rows,
+        ("0015", [b"a=b", b"z=y"], "home.example.org", "/cookie-parser-result", b"a=b; z=y"),
+    )
+    list.push(
+        mut rows,
+        ("0016", [b"z=y", b"a=b"], "home.example.org", "/cookie-parser-result", b"z=y; a=b"),
+    )
+    list.push(
+        mut rows,
+        ("0017", [b"z=y, a=b"], "home.example.org", "/cookie-parser-result", b"z=y, a=b"),
+    )
+    list.push(
+        mut rows,
+        ("0018", [b"z=y; foo=bar, a=b"], "home.example.org", "/cookie-parser-result", b"z=y"),
+    )
+    list.push(
+        mut rows,
+        (
+            "0019",
+            [b"foo=b;max-age=3600, c=d;path=/"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=b",
+        ),
+    )
+    list.push(
+        mut rows,
+        ("0020", [b"a=b", b"=", b"c=d"], "home.example.org", "/cookie-parser-result", b"a=b; c=d"),
+    )
+    list.push(
+        mut rows,
+        ("0021", [b"a=b", b"=x", b"c=d"], "home.example.org", "/cookie-parser-result", b"a=b; c=d"),
+    )
+    list.push(
+        mut rows,
+        (
+            "0022",
+            [b"a=b", b"x=", b"c=d"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"a=b; x=; c=d",
+        ),
+    )
+    list.push(mut rows, ("0023", [b"foo", b""], "home.example.org", "/cookie-parser-result", b""))
+    list.push(mut rows, ("0024", [b"foo", b"="], "home.example.org", "/cookie-parser-result", b""))
+    list.push(
+        mut rows,
+        ("0025", [b"foo", b"; bar"], "home.example.org", "/cookie-parser-result", b""),
+    )
+    list.push(mut rows, ("0026", [b"foo", b""], "home.example.org", "/cookie-parser-result", b""))
+    list.push(
+        mut rows,
+        ("0027", [b"foo", b"bar"], "home.example.org", "/cookie-parser-result", b""),
+    )
+    list.push(mut rows, ("0028", [b"foo", b""], "home.example.org", "/cookie-parser-result", b""))
+    list.push(
+        mut rows,
+        ("attribute0001", [b"foo=bar; Secure"], "home.example.org", "/cookie-parser-result", b""),
+    )
+    list.push(
+        mut rows,
+        ("attribute0002", [b"foo=bar; seCURe"], "home.example.org", "/cookie-parser-result", b""),
+    )
+    list.push(
+        mut rows,
+        (
+            "attribute0003",
+            [b"foo=bar; \"Secure\""],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        ("attribute0004", [b"foo=bar; Secure="], "home.example.org", "/cookie-parser-result", b""),
+    )
+    list.push(
+        mut rows,
+        (
+            "attribute0005",
+            [b"foo=bar; Secure=aaaa"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "attribute0006",
+            [b"foo=bar; Secure qux"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "attribute0007",
+            [b"foo=bar; Secure =aaaaa"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "attribute0008",
+            [b"foo=bar; Secure= aaaaa"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "attribute0009",
+            [b"foo=bar; Secure; qux"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "attribute0010",
+            [b"foo=bar; Secure;qux"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "attribute0011",
+            [b"foo=bar; Secure    ; qux"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "attribute0012",
+            [b"foo=bar;                Secure"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "attribute0013",
+            [b"foo=bar;       Secure     ;"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "attribute0014",
+            [b"foo=bar; Path"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "attribute0015",
+            [b"foo=bar; Path="],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "attribute0016",
+            [b"foo=bar; Path=/"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "attribute0017",
+            [b"foo=bar; Path=/qux"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "attribute0018",
+            [b"foo=bar; Path    =/qux"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "attribute0019",
+            [b"foo=bar; Path=    /qux"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "attribute0020",
+            [b"foo=bar; Path=/qux      ; taz"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "attribute0021",
+            [b"foo=bar; Path=/qux; Path=/"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "attribute0022",
+            [b"foo=bar; Path=/; Path=/qux"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "attribute0023",
+            [b"foo=bar; Path=/qux; Path=/cookie-parser-result"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "attribute0024",
+            [b"foo=bar; Path=/cookie-parser-result; Path=/qux"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "attribute0025",
+            [b"foo=bar; qux; Secure"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "attribute0026",
+            [b"foo=bar; qux=\"aaa;bbb\"; Secure"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "charset0001",
+            [
+                b"foo=\xe6\x98\xa5\xe8\x8a\x82\xe5\x9b\x9e\xe5\xae\xb6\xe8\xb7\xaf\xc2\xb7\xe6\x98\xa5\xe8\xbf\x90\xe5\xae\x8c\xe5\x85\xa8\xe6\x89\x8b\xe5\x86\x8c",
+            ],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=\xe6\x98\xa5\xe8\x8a\x82\xe5\x9b\x9e\xe5\xae\xb6\xe8\xb7\xaf\xc2\xb7\xe6\x98\xa5\xe8\xbf\x90\xe5\xae\x8c\xe5\x85\xa8\xe6\x89\x8b\xe5\x86\x8c",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "charset0002",
+            [
+                b"\xe6\x98\xa5\xe8\x8a\x82\xe5\x9b\x9e=\xe5\xae\xb6\xe8\xb7\xaf\xc2\xb7\xe6\x98\xa5\xe8\xbf\x90\xe5\xae\x8c\xe5\x85\xa8\xe6\x89\x8b\xe5\x86\x8c",
+            ],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"\xe6\x98\xa5\xe8\x8a\x82\xe5\x9b\x9e=\xe5\xae\xb6\xe8\xb7\xaf\xc2\xb7\xe6\x98\xa5\xe8\xbf\x90\xe5\xae\x8c\xe5\x85\xa8\xe6\x89\x8b\xe5\x86\x8c",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "charset0003",
+            [
+                b"\xe6\x98\xa5\xe8\x8a\x82\xe5\x9b\x9e=\xe5\xae\xb6\xe8\xb7\xaf\xc2\xb7\xe6\x98\xa5\xe8\xbf\x90; \xe5\xae\x8c\xe5\x85\xa8\xe6\x89\x8b\xe5\x86\x8c",
+            ],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"\xe6\x98\xa5\xe8\x8a\x82\xe5\x9b\x9e=\xe5\xae\xb6\xe8\xb7\xaf\xc2\xb7\xe6\x98\xa5\xe8\xbf\x90",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "charset0004",
+            [
+                b"foo=\"\xe6\x98\xa5\xe8\x8a\x82\xe5\x9b\x9e\xe5\xae\xb6\xe8\xb7\xaf\xc2\xb7\xe6\x98\xa5\xe8\xbf\x90\xe5\xae\x8c\xe5\x85\xa8\xe6\x89\x8b\xe5\x86\x8c\"",
+            ],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=\"\xe6\x98\xa5\xe8\x8a\x82\xe5\x9b\x9e\xe5\xae\xb6\xe8\xb7\xaf\xc2\xb7\xe6\x98\xa5\xe8\xbf\x90\xe5\xae\x8c\xe5\x85\xa8\xe6\x89\x8b\xe5\x86\x8c\"",
+        ),
+    )
+    list.push(
+        mut rows,
+        ("chromium0001", [b"a=b"], "home.example.org", "/cookie-parser-result", b"a=b"),
+    )
+    list.push(
+        mut rows,
+        (
+            "chromium0002",
+            [b"aBc=\"zzz \"   ;"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"aBc=\"zzz \"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "chromium0003",
+            [b"aBc=\"zzz \" ;"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"aBc=\"zzz \"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "chromium0004",
+            [b"aBc=\"zz;pp\" ; ;"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"aBc=\"zz",
+        ),
+    )
+    list.push(
+        mut rows,
+        ("chromium0005", [b"aBc=\"zz ;"], "home.example.org", "/cookie-parser-result", b"aBc=\"zz"),
+    )
+    list.push(
+        mut rows,
+        (
+            "chromium0006",
+            [b"aBc=\"zzz \"   \"ppp\"  ;"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"aBc=\"zzz \"   \"ppp\"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "chromium0007",
+            [b"aBc=\"zzz \"   \"ppp\" ;"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"aBc=\"zzz \"   \"ppp\"",
+        ),
+    )
+    list.push(
+        mut rows,
+        ("chromium0008", [b"aBc=A\"B ;"], "home.example.org", "/cookie-parser-result", b"aBc=A\"B"),
+    )
+    list.push(
+        mut rows,
+        ("chromium0009", [b"BLAHHH; path=/;"], "home.example.org", "/cookie-parser-result", b""),
+    )
+    list.push(
+        mut rows,
+        (
+            "chromium0010",
+            [b"\"BLA\\\"HHH\"; path=/;"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        ("chromium0011", [b"a=\"B"], "home.example.org", "/cookie-parser-result", b"a=\"B"),
+    )
+    list.push(
+        mut rows,
+        ("chromium0012", [b"=ABC"], "home.example.org", "/cookie-parser-result", b""),
+    )
+    list.push(
+        mut rows,
+        (
+            "chromium0013",
+            [b"ABC=;  path = /"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"ABC=",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "chromium0014",
+            [b"A  = BC  ;foo;;;   bar"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"A=BC",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "chromium0015",
+            [b"A=== BC  ;foo;;;   bar"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"A=== BC",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "chromium0016",
+            [
+                b"foo=\"zohNumRKgI0oxyhSsV3Z7D\"  ; expires=Sun, 18-Apr-2027 21:06:29 GMT ; path=/  ;  ",
+            ],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=\"zohNumRKgI0oxyhSsV3Z7D\"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "chromium0017",
+            [b"foo=zohNumRKgI0oxyhSsV3Z7D  ; expires=Sun, 18-Apr-2027 21:06:29 GMT ; path=/  ;  "],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=zohNumRKgI0oxyhSsV3Z7D",
+        ),
+    )
+    list.push(mut rows, ("chromium0018", [b""], "home.example.org", "/cookie-parser-result", b""))
+    list.push(
+        mut rows,
+        (
+            "chromium0019",
+            [
+                b"a=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"a=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+    )
+    list.push(mut rows, ("chromium0021", [b""], "home.example.org", "/cookie-parser-result", b""))
+    list.push(
+        mut rows,
+        (
+            "comma0001",
+            [b"foo=bar, baz=qux"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar, baz=qux",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "comma0002",
+            [b"foo=\"bar, baz=qux\""],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=\"bar, baz=qux\"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "comma0003",
+            [b"foo=bar; b,az=qux"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "comma0004",
+            [b"foo=bar; baz=q,ux"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "comma0005",
+            [b"foo=bar; Max-Age=50,399"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "comma0006",
+            [b"foo=bar; Expires=Fri, 07 Aug 2019 08:04:19 GMT"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "comma0007",
+            [b"foo=bar; Expires=Fri 07 Aug 2019 08:04:19 GMT, baz=qux"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0001",
+            [b"foo=bar; domain=home.example.org"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0002",
+            [b"foo=bar; domain=home.example.org"],
+            "sibling.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0003",
+            [b"foo=bar; domain=.home.example.org"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0004",
+            [b"foo=bar; domain=home.example.org"],
+            "subdomain.home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0005",
+            [b"foo=bar; domain=.home.example.org"],
+            "subdomain.home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0006",
+            [b"foo=bar; domain=.home.example.org"],
+            "sibling.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0007",
+            [b"foo=bar; domain=sibling.example.org"],
+            "sibling.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0008",
+            [b"foo=bar; domain=.example.org"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0009",
+            [b"foo=bar; domain=example.org"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0010",
+            [b"foo=bar; domain=..home.example.org"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0011",
+            [b"foo=bar; domain=home..example.org"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0012",
+            [b"foo=bar; domain=  .home.example.org"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0013",
+            [b"foo=bar; domain=  .  home.example.org"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0014",
+            [b"foo=bar; domain=home.example.org."],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0015",
+            [b"foo=bar; domain=home.example.org.."],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0016",
+            [b"foo=bar; domain=home.example.org ."],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        ("domain0017", [b"foo=bar; domain=.org"], "home.example.org", "/cookie-parser-result", b""),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0018",
+            [b"foo=bar; domain=.org."],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0019",
+            [b"foo=bar; domain=home.example.org", b"foo2=bar2; domain=.home.example.org"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar; foo2=bar2",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0020",
+            [b"foo2=bar2; domain=.home.example.org", b"foo=bar; domain=home.example.org"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo2=bar2; foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0021",
+            [b"foo=bar; domain=\"home.example.org\""],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0022",
+            [b"foo=bar; domain=home.example.org", b"foo2=bar2; domain=.example.org"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar; foo2=bar2",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0023",
+            [b"foo2=bar2; domain=.example.org", b"foo=bar; domain=home.example.org"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo2=bar2; foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0024",
+            [b"foo=bar; domain=.example.org; domain=home.example.org"],
+            "sibling.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0025",
+            [b"foo=bar; domain=home.example.org; domain=.example.org"],
+            "sibling.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0026",
+            [b"foo=bar; domain=home.eXaMpLe.org"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0027",
+            [b"foo=bar; domain=home.example.org:8888"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0028",
+            [b"foo=bar; domain=subdomain.home.example.org"],
+            "subdomain.home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        ("domain0029", [b"foo=bar"], "subdomain.home.example.org", "/cookie-parser-result", b""),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0031",
+            [b"foo=bar; domain=home.example.org; domain=.example.org"],
+            "sibling.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0033",
+            [b"foo=bar; domain=home.example.org"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0034",
+            [b"foo=bar; domain=home.example.org; domain=home.example.com"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0035",
+            [b"foo=bar; domain=home.example.com; domain=home.example.org"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0036",
+            [b"foo=bar; domain=home.example.org; domain=home.example.com; domain=home.example.org"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0037",
+            [b"foo=bar; domain=home.example.com; domain=home.example.org; domain=home.example.com"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0038",
+            [b"foo=bar; domain=home.example.org; domain=home.example.org"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0039",
+            [b"foo=bar; domain=home.example.org; domain=example.org"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0040",
+            [b"foo=bar; domain=example.org; domain=home.example.org"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0041",
+            [b"foo=bar; domain=.sibling.example.org"],
+            "sibling.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "domain0042",
+            [b"foo=bar; domain=.sibling.home.example.org"],
+            "sibling.home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        ("mozilla0001", [b"foo=bar; max-age=-1"], "home.example.org", "/cookie-parser-result", b""),
+    )
+    list.push(
+        mut rows,
+        ("mozilla0002", [b"foo=bar; max-age=0"], "home.example.org", "/cookie-parser-result", b""),
+    )
+    list.push(
+        mut rows,
+        (
+            "mozilla0003",
+            [b"foo=bar; expires=Thu, 10 Apr 1980 16:33:12 GMT"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "mozilla0004",
+            [b"foo=bar; max-age=60"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "mozilla0005",
+            [b"foo=bar; max-age=-20"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "mozilla0006",
+            [b"foo=bar; max-age=60"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "mozilla0007",
+            [b"foo=bar; expires=Thu, 10 Apr 1980 16:33:12 GMT"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "mozilla0008",
+            [b"foo=bar; max-age=60", b"foo1=bar; max-age=60"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar; foo1=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "mozilla0009",
+            [b"foo=bar; max-age=60", b"foo1=bar; max-age=60", b"foo=differentvalue; max-age=0"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo1=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "mozilla0010",
+            [
+                b"foo=bar; max-age=60",
+                b"foo1=bar; max-age=60",
+                b"foo=differentvalue; max-age=0",
+                b"foo2=evendifferentvalue; max-age=0",
+            ],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo1=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "mozilla0011",
+            [
+                b"test=parser; domain=.parser.test; ;; ;=; ,,, ===,abc,=; abracadabra! max-age=20;=;;",
+            ],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "mozilla0012",
+            [b"test=\"fubar! = foo;bar\\\";\" parser; max-age=6", b"five; max-age=2.63,"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"test=\"fubar! = foo",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "mozilla0013",
+            [b"test=kill; max-age=0", b"five; max-age=0"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(mut rows, ("mozilla0014", [b"six"], "home.example.org", "/cookie-parser-result", b""))
+    list.push(
+        mut rows,
+        ("mozilla0015", [b"six", b"seven"], "home.example.org", "/cookie-parser-result", b""),
+    )
+    list.push(
+        mut rows,
+        (
+            "mozilla0016",
+            [b"six", b"seven", b"=eight"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "mozilla0017",
+            [b"six", b"seven", b"=eight", b"test=six"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"test=six",
+        ),
+    )
+    list.push(
+        mut rows,
+        ("name0001", [b"a=bar"], "home.example.org", "/cookie-parser-result", b"a=bar"),
+    )
+    list.push(
+        mut rows,
+        ("name0002", [b"1=bar"], "home.example.org", "/cookie-parser-result", b"1=bar"),
+    )
+    list.push(
+        mut rows,
+        ("name0003", [b"$=bar"], "home.example.org", "/cookie-parser-result", b"$=bar"),
+    )
+    list.push(
+        mut rows,
+        ("name0004", [b"!a=bar"], "home.example.org", "/cookie-parser-result", b"!a=bar"),
+    )
+    list.push(
+        mut rows,
+        ("name0005", [b"@a=bar"], "home.example.org", "/cookie-parser-result", b"@a=bar"),
+    )
+    list.push(
+        mut rows,
+        ("name0006", [b"#a=bar"], "home.example.org", "/cookie-parser-result", b"#a=bar"),
+    )
+    list.push(
+        mut rows,
+        ("name0007", [b"$a=bar"], "home.example.org", "/cookie-parser-result", b"$a=bar"),
+    )
+    list.push(
+        mut rows,
+        ("name0008", [b"%a=bar"], "home.example.org", "/cookie-parser-result", b"%a=bar"),
+    )
+    list.push(
+        mut rows,
+        ("name0009", [b"^a=bar"], "home.example.org", "/cookie-parser-result", b"^a=bar"),
+    )
+    list.push(
+        mut rows,
+        ("name0010", [b"&a=bar"], "home.example.org", "/cookie-parser-result", b"&a=bar"),
+    )
+    list.push(
+        mut rows,
+        ("name0011", [b"*a=bar"], "home.example.org", "/cookie-parser-result", b"*a=bar"),
+    )
+    list.push(
+        mut rows,
+        ("name0012", [b"(a=bar"], "home.example.org", "/cookie-parser-result", b"(a=bar"),
+    )
+    list.push(
+        mut rows,
+        ("name0013", [b")a=bar"], "home.example.org", "/cookie-parser-result", b")a=bar"),
+    )
+    list.push(
+        mut rows,
+        ("name0014", [b"-a=bar"], "home.example.org", "/cookie-parser-result", b"-a=bar"),
+    )
+    list.push(
+        mut rows,
+        ("name0015", [b"_a=bar"], "home.example.org", "/cookie-parser-result", b"_a=bar"),
+    )
+    list.push(
+        mut rows,
+        ("name0016", [b"+=bar"], "home.example.org", "/cookie-parser-result", b"+=bar"),
+    )
+    list.push(mut rows, ("name0017", [b"=a=bar"], "home.example.org", "/cookie-parser-result", b""))
+    list.push(
+        mut rows,
+        ("name0018", [b"a =bar"], "home.example.org", "/cookie-parser-result", b"a=bar"),
+    )
+    list.push(
+        mut rows,
+        ("name0019", [b"\"a=bar"], "home.example.org", "/cookie-parser-result", b"\"a=bar"),
+    )
+    list.push(
+        mut rows,
+        ("name0020", [b"\"a=b\"=bar"], "home.example.org", "/cookie-parser-result", b"\"a=b\"=bar"),
+    )
+    list.push(
+        mut rows,
+        (
+            "name0021",
+            [b"\"a=b\"=bar", b"\"a=qux"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"\"a=qux",
+        ),
+    )
+    list.push(
+        mut rows,
+        ("name0022", [b"foo=bar"], "home.example.org", "/cookie-parser-result", b"foo=bar"),
+    )
+    list.push(
+        mut rows,
+        ("name0023", [b"foo;bar=baz"], "home.example.org", "/cookie-parser-result", b""),
+    )
+    list.push(
+        mut rows,
+        (
+            "name0024",
+            [b"$Version=1; foo=bar"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"$Version=1",
+        ),
+    )
+    list.push(
+        mut rows,
+        ("name0025", [b"===a=bar"], "home.example.org", "/cookie-parser-result", b""),
+    )
+    list.push(
+        mut rows,
+        ("name0026", [b"foo=bar    "], "home.example.org", "/cookie-parser-result", b"foo=bar"),
+    )
+    list.push(
+        mut rows,
+        ("name0027", [b"foo=bar    ;"], "home.example.org", "/cookie-parser-result", b"foo=bar"),
+    )
+    list.push(mut rows, ("name0028", [b"=a"], "home.example.org", "/cookie-parser-result", b""))
+    list.push(mut rows, ("name0029", [b"="], "home.example.org", "/cookie-parser-result", b""))
+    list.push(
+        mut rows,
+        ("name0030", [b"foo bar=baz"], "home.example.org", "/cookie-parser-result", b"foo bar=baz"),
+    )
+    list.push(
+        mut rows,
+        ("name0031", [b"\"foo;bar\"=baz"], "home.example.org", "/cookie-parser-result", b""),
+    )
+    list.push(
+        mut rows,
+        ("name0032", [b"\"foo\\\"bar;baz\"=qux"], "home.example.org", "/cookie-parser-result", b""),
+    )
+    list.push(
+        mut rows,
+        ("name0033", [b"=foo=bar", b"aaa"], "home.example.org", "/cookie-parser-result", b""),
+    )
+    list.push(
+        mut rows,
+        (
+            "ordering0001",
+            [
+                b"key=val0;",
+                b"key=val1; path=/cookie-parser-result",
+                b"key=val2; path=/",
+                b"key=val3; path=/bar",
+                b"key=val4; domain=.example.org",
+                b"key=val5; domain=.example.org; path=/cookie-parser-result/foo",
+            ],
+            "home.example.org",
+            "/cookie-parser-result/foo/baz",
+            b"key=val5; key=val1; key=val2; key=val4",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "path0001",
+            [b"a=b; path=/", b"x=y; path=/cookie-parser-result"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"x=y; a=b",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "path0002",
+            [b"a=b; path=/cookie-parser-result", b"x=y; path=/"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"a=b; x=y",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "path0003",
+            [b"x=y; path=/", b"a=b; path=/cookie-parser-result"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"a=b; x=y",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "path0004",
+            [b"x=y; path=/cookie-parser-result", b"a=b; path=/"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"x=y; a=b",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "path0005",
+            [b"foo=bar; path=/cookie-parser-result/foo"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "path0006",
+            [b"foo=bar", b"foo=qux; path=/cookie-parser-result/foo"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "path0007",
+            [b"foo=bar; path=/cookie-parser-result/foo"],
+            "home.example.org",
+            "/cookie-parser-result/foo",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "path0008",
+            [b"foo=bar; path=/cookie-parser-result/foo"],
+            "home.example.org",
+            "/cookie-parser-result/bar",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "path0009",
+            [b"foo=bar; path=/cookie-parser-result/foo/qux"],
+            "home.example.org",
+            "/cookie-parser-result/foo",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "path0010",
+            [b"foo=bar; path=/cookie-parser-result/foo/qux"],
+            "home.example.org",
+            "/cookie-parser-result/foo/qux",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "path0011",
+            [b"foo=bar; path=/cookie-parser-result/foo/qux"],
+            "home.example.org",
+            "/cookie-parser-result/bar/qux",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "path0012",
+            [b"foo=bar; path=/cookie-parser-result/foo/qux"],
+            "home.example.org",
+            "/cookie-parser-result/foo/baz",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "path0013",
+            [b"foo=bar; path=/cookie-parser-result/foo/qux/"],
+            "home.example.org",
+            "/cookie-parser-result/foo/baz",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "path0014",
+            [b"foo=bar; path=/cookie-parser-result/foo/qux/"],
+            "home.example.org",
+            "/cookie-parser-result/foo/qux",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "path0015",
+            [b"foo=bar; path=/cookie-parser-result/foo/qux/"],
+            "home.example.org",
+            "/cookie-parser-result/foo/qux/",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "path0016",
+            [b"foo=bar; path=/cookie-parser-result/foo/"],
+            "home.example.org",
+            "/cookie-parser-result/foo/qux",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "path0017",
+            [b"foo=bar; path=/cookie-parser-result/foo/"],
+            "home.example.org",
+            "/cookie-parser-result/foo//qux",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "path0018",
+            [b"foo=bar; path=/cookie-parser-result/foo/"],
+            "home.example.org",
+            "/cookie-parser-result/fooqux",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        ("path0019", [b"foo=bar; path"], "home.example.org", "/cookie-parser-result", b"foo=bar"),
+    )
+    list.push(
+        mut rows,
+        ("path0020", [b"foo=bar; path="], "home.example.org", "/cookie-parser-result", b"foo=bar"),
+    )
+    list.push(
+        mut rows,
+        ("path0021", [b"foo=bar; path=/"], "home.example.org", "/cookie-parser-result", b"foo=bar"),
+    )
+    list.push(
+        mut rows,
+        (
+            "path0022",
+            [b"foo=bar; path= /"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "path0023",
+            [b"foo=bar; Path=/cookie-PARSER-result"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "path0024",
+            [b"foo=bar; path=/cookie-parser-result/foo/qux?"],
+            "home.example.org",
+            "/cookie-parser-result/foo/qux",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "path0025",
+            [b"foo=bar; path=/cookie-parser-result/foo/qux#"],
+            "home.example.org",
+            "/cookie-parser-result/foo/qux",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "path0026",
+            [b"foo=bar; path=/cookie-parser-result/foo/qux;"],
+            "home.example.org",
+            "/cookie-parser-result/foo/qux",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "path0027",
+            [b"foo=bar; path=\"/cookie-parser-result/foo/qux;\""],
+            "home.example.org",
+            "/cookie-parser-result/foo/qux",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "path0028",
+            [b"foo=bar; path=/cookie-parser-result/f%6Fo/bar"],
+            "home.example.org",
+            "/cookie-parser-result/foo/bar",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "path0029",
+            [
+                b"a=b; \x09path\x09=\x09/cookie-parser-result\x09",
+                b"x=y; \x09path\x09=\x09/book\x09",
+            ],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"a=b",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "path0030",
+            [b"foo=bar; path=/dog; path="],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "path0031",
+            [b"foo=bar; path=; path=/dog"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "path0032",
+            [b"foo=bar; path=/cookie-parser-result", b"foo=qux; path=/cookie-parser-result/"],
+            "home.example.org",
+            "/cookie-parser-result/dog",
+            b"foo=qux; foo=bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        ("value0001", [b"foo=  bar"], "home.example.org", "/cookie-parser-result", b"foo=bar"),
+    )
+    list.push(
+        mut rows,
+        (
+            "value0002",
+            [b"foo=\"bar\""],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=\"bar\"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "value0003",
+            [b"foo=\"  bar \""],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=\"  bar \"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "value0004",
+            [b"foo=\"bar;baz\""],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=\"bar",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "value0005",
+            [b"foo=\"bar=baz\""],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=\"bar=baz\"",
+        ),
+    )
+    list.push(
+        mut rows,
+        (
+            "value0006",
+            [b"foo\x09=\x09bar\x09 \x09;\x09ttt"],
+            "home.example.org",
+            "/cookie-parser-result",
+            b"foo=bar",
+        ),
+    )
+    rows
+}
