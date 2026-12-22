@@ -19,6 +19,7 @@ pkg_v1.Package(
         sources: [
             ("laws/cookie_laws.hirsel", "cookie_laws"),
             ("laws/http_state_rows.hirsel", "cookie_laws"),
+            ("laws/go_jar_rows.hirsel", "cookie_laws"),
             ("laws/sse_laws.hirsel", "sse_laws"),
             ("laws/cors_laws.hirsel", "cors_laws"),
             ("laws/etag_laws.hirsel", "etag_laws"),

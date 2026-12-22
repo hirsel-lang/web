@@ -555,10 +555,6 @@ pub fn http_state_parser_cases_send_the_upstream_cookie_header() -> Result[(), S
     let mut bad = string.new()
     let mut checked = 0u64
     for (name, headers, host, path, expected) in http_state_rows() {
-        // §5.3 step 5 rejects public suffixes; the jar carries no public suffix list.
-        if name == "domain0017" {
-            continue
-        }
         let mut j = cookie.jar()
         for h in headers {
             let _ = cookie.jar_store(mut j, "home.example.org", "/cookie-parser", false, now, h)
@@ -572,10 +568,100 @@ pub fn http_state_parser_cases_send_the_upstream_cookie_header() -> Result[(), S
     if !string.is_empty(bad) {
         fail("Cookie headers differ: \(bad)")
     }
-    if checked != 213 {
-        return Error(
-            "http-state 155e45c has 222 parser cases: 8 disabled or optional, 1 public suffix",
+    if checked != 214 {
+        return Error("http-state 155e45c has 222 parser cases: 8 disabled or optional")
+    }
+    Ok(())
+}
+
+/// Go's cookiejar tables: each step stores its Set-Cookie headers, and each ask must send
+/// exactly the cookies Go sends, in order.
+@test
+pub fn go_cookiejar_cases_send_the_same_cookies() -> Result[(), String] {
+    // 2013-01-01 12:00:00 UTC, the clock of the Go tables.
+    let start = 1357041600i64
+    let mut bad = string.new()
+    let mut j = cookie.jar()
+    for step in go_jar_steps() {
+        if step.fresh {
+            j = cookie.jar()
+        }
+        for h in step.headers {
+            let _ = cookie.jar_store(
+                mut j,
+                step.host,
+                step.path,
+                step.secure,
+                start,
+                string.as_bytes(h),
+            )
+        }
+        let _ = cookie.jar_prune(mut j, start + 1)
+        if cookie.jar_len(j) != step.held {
+            string.push(
+                mut bad, "\n\(step.name) holds \(cookie.jar_len(j)) cookies, not \(step.held)",
+            )
+        }
+        for ask in step.asks {
+            let got = cookie.jar_cookie_header(j, ask.host, ask.path, ask.secure, start + ask.after)
+            if got != ask.cookies {
+                string.push(
+                    mut bad, "\n\(step.name) \(ask.host)\(ask.path): got \(got), Go sends \(ask.cookies)",
+                )
+            }
+        }
+    }
+    if !string.is_empty(bad) {
+        return Error(take bad)
+    }
+    Ok(())
+}
+
+/// RFC 6265bis §5.7, with its example: while /login holds a Secure cookie, an insecure
+/// origin cannot set the name for /login/en, but can for /.
+@test
+pub fn insecure_origins_cannot_cover_secure_cookies() -> Result[(), String] {
+    let now = 1357041600i64
+    let cases: List[
+        (String, String, String, bool, String),
+    ] = [
+        ("app.host.test", "/login", "a=new; Path=/login", false, "a=safe"),
+        ("app.host.test", "/login", "a=new; Path=/login/en", false, "a=safe"),
+        ("app.host.test", "/login", "a=; Max-Age=0; Path=/login", false, "a=safe"),
+        ("app.host.test", "/login", "a=new; Path=/login; Domain=host.test", false, "a=safe"),
+        ("app.host.test", "/login", "a=new; Path=/", false, "a=safe; a=new"),
+        ("app.host.test", "/login", "b=new; Path=/login", false, "a=safe; b=new"),
+        ("app.host.test", "/login", "a=new; Path=/login", true, "a=new"),
+        ("other.host.test", "/login", "a=new; Path=/login", false, "a=safe"),
+    ]
+    for (host, at, header, secure, expected) in cases {
+        let mut j = cookie.jar()
+        let _ = cookie.jar_store(
+            mut j,
+            "app.host.test",
+            "/",
+            true,
+            now,
+            b"a=safe; Path=/login; Secure; Max-Age=60",
         )
+        let _ = cookie.jar_store(mut j, host, at, secure, now, string.as_bytes(header))
+        let got = cookie.jar_cookie_header(j, "app.host.test", "/login/en", true, now)
+        if got != expected {
+            return Error("\(header) from \(host): sent \(got), not \(expected)")
+        }
+        // Once the Secure cookie expires, the name is free again.
+        let _ = cookie.jar_store(
+            mut j,
+            "app.host.test",
+            "/login",
+            false,
+            now + 60,
+            b"a=late; Path=/login",
+        )
+        let later = cookie.jar_cookie_header(j, "app.host.test", "/login", false, now + 60)
+        if !string.starts_with(later, "a=late") && !string.ends_with(later, "a=late") {
+            return Error("an expired Secure cookie still blocked \(header)")
+        }
     }
     Ok(())
 }

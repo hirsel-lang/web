@@ -136,6 +136,20 @@ pub fn cors_not_cors_and_wildcard_simple_preflight() -> Result[(), String] {
             )) {
         return Error("wildcard preflight response headers mismatch")
     }
+
+    // Fetch, CORS non-wildcard request-header name: `*` does not cover Authorization.
+    let with_auth = cors.Request(
+        method: string.from("OPTIONS"),
+        origin: Some(string.from("https://client.example")),
+        access_control_request_method: Some(string.from("GET")),
+        access_control_request_headers: Some(string.from("authorization,x-custom")),
+    )
+    let Ok(PreflightAllowed(headers: ah)) = cors.evaluate(p, with_auth) else {
+        return Error("expected PreflightAllowed for Authorization")
+    }
+    if find_header(ah, "Access-Control-Allow-Headers") != Some(string.from("*, Authorization")) {
+        return Error("a browser refuses Authorization unless the reply names it")
+    }
     Ok(())
 }
 

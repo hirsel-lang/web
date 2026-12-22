@@ -77,6 +77,30 @@ pub fn cache_control_presets_and_edge_cases() -> Result[(), String] {
         return Error("bare max-stale / empty segments mismatch")
     }
 
+    // RFC 9111 §4.2.1: of repeated directives the first counts, across joined field lines too.
+    // The unqualified private and no-cache forbid more than the forms with field names.
+    let repeated: List[
+        (String, String),
+    ] = [
+        ("max-age=1, max-age=999999", "max-age=1"),
+        (
+            "max-age=0, public, Max-Age=60, s-maxage=5, s-maxage=600",
+            "public, max-age=0, s-maxage=5",
+        ),
+        ("max-stale, max-stale=5", "max-stale"),
+        ("private, private=\"X-Auth\"", "private"),
+        ("private=\"X-Auth\", private", "private"),
+        ("no-cache=\"A\", no-cache=\"B\"", "no-cache=\"A, B\""),
+        ("no-cache=\"A\", no-cache, no-cache=\"B\"", "no-cache"),
+    ]
+    for (raw, expected) in repeated {
+        let cc = cache_control.parse(string.as_bytes(raw), 8) ?=> |_| string.from(raw)
+        let got = cache_control.format(cc) ?=> |_| string.from(raw)
+        if got != expected {
+            return Error("\(raw) reads as \(got), not \(expected)")
+        }
+    }
+
     // Huge delta-seconds saturates per RFC 9111 §1.2.2.
     let huge = cache_control.parse(b"max-age=999999999999999999999999999", 8)
         ?=> |_| string.from("huge max-age failed")

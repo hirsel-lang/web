@@ -21,5 +21,28 @@ jobs:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@bf44d0a19ff846c0a2dfbd813923d78e57371560
     with:
       required: |
+        hirsel.ai/web@1/cache_control_laws/cache_control_parse_standard_and_extensions
+        hirsel.ai/web@1/cache_control_laws/cache_control_presets_and_edge_cases
+        hirsel.ai/web@1/cache_control_laws/cache_control_rejects_malformed_inputs
+        hirsel.ai/web@1/cookie_laws/cookie_control_chars_and_delimiters_rejected
+        hirsel.ai/web@1/cookie_laws/cookie_jar_matching_and_lifecycle
+        hirsel.ai/web@1/cookie_laws/cookie_pairs_round_trip
+        hirsel.ai/web@1/cookie_laws/cookie_samesite_and_prefixes
+        hirsel.ai/web@1/cookie_laws/go_cookiejar_cases_send_the_same_cookies
         hirsel.ai/web@1/cookie_laws/http_state_parser_cases_send_the_upstream_cookie_header
-      floors: '{".": 22}'
+        hirsel.ai/web@1/cookie_laws/insecure_origins_cannot_cover_secure_cookies
+        hirsel.ai/web@1/cookie_laws/set_cookie_attributes_round_trip
+        hirsel.ai/web@1/cookie_laws/set_cookie_max_age_and_dates
+        hirsel.ai/web@1/cors_laws/cors_not_cors_and_wildcard_simple_preflight
+        hirsel.ai/web@1/cors_laws/cors_rejects_wildcard_with_credentials
+        hirsel.ai/web@1/cors_laws/cors_strict_allowlist_credentials_and_vary
+        hirsel.ai/web@1/etag_laws/etag_if_match_and_if_none_match
+        hirsel.ai/web@1/etag_laws/etag_parse_format_and_validation
+        hirsel.ai/web@1/etag_laws/etag_strong_and_weak_comparison_table
+        hirsel.ai/web@1/sse_laws/sse_encoder_injection_and_round_trip
+        hirsel.ai/web@1/sse_laws/sse_retry_overflow_and_feed_control
+        hirsel.ai/web@1/sse_laws/whatwg_examples_all_chunk_splits
+        hirsel.ai/web@1/sse_laws/wpt_bom_handling
+        hirsel.ai/web@1/sse_laws/wpt_eventsource_encode_vectors
+        hirsel.ai/web@1/sse_laws/wpt_field_parsing_comments_and_nulls
+      floors: '{".": 24}'

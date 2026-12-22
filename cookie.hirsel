@@ -1150,6 +1150,38 @@ fn remove_matching(
     }
 }
 
+fn has_dot(domain: String) -> bool noalloc {
+    list.find_byte(string.as_bytes(domain), 0, string.byte_len(domain), b'.') != None
+}
+
+/// Whether a cookie from an insecure origin would replace or shadow a live Secure
+/// cookie of the same name (RFC 6265bis §5.7).
+fn covers_secure(
+    j: CookieJar,
+    name: String,
+    domain: String,
+    path: String,
+    now: i64,
+) -> bool noalloc {
+    for i in 0u64 .. list.len(j.entries) {
+        let live = match j.entries[i].expiry_unix_secs {
+            Some(at) => at > now,
+            None => true,
+        }
+        if live
+            && j.entries[i].secure
+            && j.entries[i].name == name
+            && (
+                domain_matches(domain, j.entries[i].domain)
+                    || domain_matches(j.entries[i].domain, domain)
+            )
+            && path_matches(path, j.entries[i].path) {
+            return true
+        }
+    }
+    false
+}
+
 /// Processes a `Set-Cookie` header for the given request context and explicit
 /// UTC Unix timestamp (`now_unix_secs`).
 ///
@@ -1157,7 +1189,11 @@ fn remove_matching(
 /// - `__Host-` and `__Secure-` prefix rules require `is_secure == true` and
 ///   matching attributes.
 /// - `Secure` cookies cannot be set over an insecure origin (`!is_secure`).
-/// - `Domain` attribute must domain-match `request_host`.
+/// - An insecure origin cannot replace or shadow a live `Secure` cookie of the
+///   same name whose domain and path cover the new one.
+/// - `Domain` attribute must domain-match `request_host`. A single-label domain
+///   and an address name one host only. Longer public suffixes such as `co.uk`
+///   are accepted, because the jar carries no public suffix list.
 /// - `Max-Age` takes precedence over `Expires`; expired cookies remove any
 ///   existing entry with the same `(name, domain, path)` and are not stored.
 ///
@@ -1204,7 +1240,13 @@ pub fn jar_store(
             if !domain_matches(canon_host, d) {
                 return Ok(false)
             }
-            (string.from(d), false)
+            // An address or a single label is its own host only (the default public
+            // suffix rule), so no other host may set or receive its cookies.
+            let narrow = is_ip_host(string.as_bytes(canon_host)) || !has_dot(d)
+            if narrow && string.byte_len(d) != string.byte_len(canon_host) {
+                return Ok(false)
+            }
+            (string.from(d), narrow)
         },
         None => (string.from(canon_host), true),
     }
@@ -1227,6 +1269,9 @@ pub fn jar_store(
         } else {
             expiry = Some(exp_secs)
         }
+    }
+    if !is_secure && covers_secure(j, parsed.name, domain, path, now_unix_secs) {
+        return Ok(false)
     }
     let old_seq = remove_matching(mut j.entries, parsed.name, domain, path)
     if expired {

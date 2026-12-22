@@ -287,7 +287,15 @@ fn append_field_list(mut out: List[String], raw_list: String, pos: u64) -> Resul
     Ok(())
 }
 
+fn keep_first(mut held: Option[u64], secs: u64) noalloc {
+    if held == None {
+        held = Some(secs)
+    }
+}
+
 /// Parses a `Cache-Control` header value into a structured `CacheControl`.
+/// A repeated directive keeps its first number of seconds (RFC 9111 §4.2.1).
+/// `private` or `no-cache` without field names overrides one that lists them.
 pub fn parse(input: Bytes, max_directives: u64) -> Result[CacheControl, Error] {
     let dirs = parse_directives(input, max_directives)?
     let mut cc = empty()
@@ -301,43 +309,55 @@ pub fn parse(input: Bytes, max_directives: u64) -> Result[CacheControl, Error] {
             let Some(v) = val else {
                 return Error(InvalidDeltaSeconds(i))
             }
-            cc.max_age = Some(parse_delta_seconds(v, i)?)
+            keep_first(mut cc.max_age, parse_delta_seconds(v, i)?)
         } else if name == "s-maxage" {
             let Some(v) = val else {
                 return Error(InvalidDeltaSeconds(i))
             }
-            cc.s_maxage = Some(parse_delta_seconds(v, i)?)
+            keep_first(mut cc.s_maxage, parse_delta_seconds(v, i)?)
         } else if name == "max-stale" {
+            let repeated = cc.max_stale
             cc.max_stale = true
+            if repeated {
+                continue
+            }
             if let Some(v) = val {
-                cc.max_stale_secs = Some(parse_delta_seconds(v, i)?)
+                keep_first(mut cc.max_stale_secs, parse_delta_seconds(v, i)?)
             }
         } else if name == "min-fresh" {
             let Some(v) = val else {
                 return Error(InvalidDeltaSeconds(i))
             }
-            cc.min_fresh = Some(parse_delta_seconds(v, i)?)
+            keep_first(mut cc.min_fresh, parse_delta_seconds(v, i)?)
         } else if name == "stale-while-revalidate" {
             let Some(v) = val else {
                 return Error(InvalidDeltaSeconds(i))
             }
-            cc.stale_while_revalidate = Some(parse_delta_seconds(v, i)?)
+            keep_first(mut cc.stale_while_revalidate, parse_delta_seconds(v, i)?)
         } else if name == "stale-if-error" {
             let Some(v) = val else {
                 return Error(InvalidDeltaSeconds(i))
             }
-            cc.stale_if_error = Some(parse_delta_seconds(v, i)?)
+            keep_first(mut cc.stale_if_error, parse_delta_seconds(v, i)?)
         } else if name == "public" {
             cc.is_public = true
         } else if name == "private" {
+            let whole = cc.is_private && list.len(cc.private_fields) == 0
             cc.is_private = true
             if let Some(v) = val {
                 append_field_list(mut cc.private_fields, v, i)?
             }
+            if whole || val == None {
+                list.clear(mut cc.private_fields)
+            }
         } else if name == "no-cache" {
+            let whole = cc.no_cache && list.len(cc.no_cache_fields) == 0
             cc.no_cache = true
             if let Some(v) = val {
                 append_field_list(mut cc.no_cache_fields, v, i)?
+            }
+            if whole || val == None {
+                list.clear(mut cc.no_cache_fields)
             }
         } else if name == "no-store" {
             cc.no_store = true

@@ -394,7 +394,24 @@ pub fn evaluate(policy: CorsPolicy, req: Request) -> Result[Decision, CorsError]
     }
     if policy.allow_any_header {
         if !policy.allow_credentials {
-            list.push(mut headers, (string.from("Access-Control-Allow-Headers"), string.from("*")))
+            // Fetch: `*` never covers Authorization, which must be listed by name.
+            let mut named = false
+            for h in requested_headers {
+                named = named || eq_ascii_ci(string.as_bytes(h), b"authorization")
+            }
+            list.push(
+                mut headers,
+                (
+                    string.from("Access-Control-Allow-Headers"),
+                    string.from(
+                        if named {
+                            "*, Authorization"
+                        } else {
+                            "*"
+                        },
+                    ),
+                ),
+            )
         } else if list.len(requested_headers) > 0 {
             list.push(
                 mut headers,
