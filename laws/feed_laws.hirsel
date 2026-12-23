@@ -281,7 +281,7 @@ fn last_seen(seen: Bytes) -> String {
         line,
         name,
     ) in [("id: run.1\ndata: first..\n\n", "run.1"), ("id: run.2\ndata: second.\n\n", "run.2")] {
-        if list.find_slice(seen, string.as_bytes(line)) != None {
+        if list.find_bytes(seen, 0, string.as_bytes(line)) != None {
             id = clone(name)
         }
     }
