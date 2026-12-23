@@ -22,6 +22,8 @@ jobs:
     with:
       seed: bootstrap-d273a171
       seed-sha256: 02f5814e9f9b7ccfe7e20e2467185fdc2b4fef3702508156ac2e5f98a6f3119e
+      tests: |
+        . --grant Tasks
       required: |
         hirsel.ai/web@1/cache_control_laws/cache_control_parse_standard_and_extensions
         hirsel.ai/web@1/cache_control_laws/cache_control_presets_and_edge_cases
@@ -41,10 +43,20 @@ jobs:
         hirsel.ai/web@1/etag_laws/etag_if_match_and_if_none_match
         hirsel.ai/web@1/etag_laws/etag_parse_format_and_validation
         hirsel.ai/web@1/etag_laws/etag_strong_and_weak_comparison_table
+        hirsel.ai/web@1/feed_laws/a_client_cut_at_any_byte_resumes_without_gap_or_repeat
+        hirsel.ai/web@1/feed_laws/a_client_that_leaves_ends_the_work_behind_it
+        hirsel.ai/web@1/feed_laws/a_failure_after_the_first_bytes_is_never_a_normal_end
+        hirsel.ai/web@1/feed_laws/a_restarted_feed_continues_its_history_or_says_it_is_lost
+        hirsel.ai/web@1/feed_laws/a_slow_client_is_cut_and_told_instead_of_buffered
+        hirsel.ai/web@1/feed_laws/a_source_waits_for_its_slow_client
+        hirsel.ai/web@1/feed_laws/a_stop_ends_open_streams_and_the_next_server_continues_them
+        hirsel.ai/web@1/feed_laws/an_event_over_the_limit_is_refused_and_takes_no_number
+        hirsel.ai/web@1/feed_laws/an_id_the_feed_cannot_continue_is_refused_before_the_head
+        hirsel.ai/web@1/feed_laws/nobody_waits_for_a_hub_that_is_gone
         hirsel.ai/web@1/sse_laws/sse_encoder_injection_and_round_trip
         hirsel.ai/web@1/sse_laws/sse_retry_overflow_and_feed_control
         hirsel.ai/web@1/sse_laws/whatwg_examples_all_chunk_splits
         hirsel.ai/web@1/sse_laws/wpt_bom_handling
         hirsel.ai/web@1/sse_laws/wpt_eventsource_encode_vectors
         hirsel.ai/web@1/sse_laws/wpt_field_parsing_comments_and_nulls
-      floors: '{".": 24}'
+      floors: '{". --grant Tasks": 34}'

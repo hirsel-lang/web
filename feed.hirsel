@@ -1,0 +1,438 @@
+//! A bounded feed of Server-Sent Events that many clients follow and resume.
+//!
+//! One task runs the `Hub`. It numbers each published event, keeps the newest
+//! ones within `Limits`, and answers followers. A follower asks for one event
+//! at a time and holds only its position, so a slow client costs no memory and
+//! never delays a publisher. When the event it needs has left the feed, its
+//! stream ends as failed: a client never skips an event unknowingly.
+//!
+//! Event ids are `<epoch>.<number>`. A client that reconnects sends its last id
+//! as `Last-Event-ID` and continues with the next event.
+
+pub type Limits: key {
+    /// Events kept for clients that reconnect or lag.
+    events: u64,
+    /// Encoded bytes of the kept events.
+    bytes: u64,
+    /// Encoded bytes of one event, with its id and blank line.
+    event_max: u64,
+    /// Clients that follow at the same time.
+    followers: u64,
+}
+
+pub type SetupError: key = Epoch | FirstNumber | Limit
+
+pub type PublishError: key = Encoding(sse.SseError) | Finished | Stopped
+
+/// How a feed ends. After `Complete` a follower's stream ends normally once it
+/// has every event. After `Failed` it ends as an incomplete body.
+pub type Ending: key = Complete | Failed
+
+/// Where a client starts. `After` takes a `Last-Event-ID` value as received.
+pub type From: send = Oldest | Newest | After(Bytes)
+
+/// Why a client cannot follow. `Lost`: the feed no longer has the event after
+/// that id, or the id is malformed, from another epoch or newer than the feed. `Done`: the feed is complete and the
+/// client has every event; answer 204, which stops a browser from reconnecting.
+/// `Broken`: the feed failed and the client has every event. `Busy`: `followers`
+/// is reached. `Closed`: the hub is gone.
+pub type Refusal: key = Lost | Done | Broken | Busy | Closed
+
+/// The client cannot have its next event.
+pub type Cut: key = Cut()
+
+type Answer: send = Event(Arc[Bytes]) | End | Broke
+
+type Place: send {
+    slot: u64,
+    next: u64,
+    event_max: u64,
+    answers: Receiver[Answer],
+    alive: Sender[()],
+}
+
+type Ask: send =
+    Publish(Option[String], Bytes, Sender[Result[u64, PublishError]])
+    | Close(Ending)
+    | Join(From, Sender[Result[Place, Refusal]])
+    | Next(u64, u64)
+
+type Slot: send {
+    alive: Receiver[()],
+    answers: Sender[Answer],
+    waiting: Option[u64],
+}
+
+/// A handle for publishers and request handlers.
+pub opaque type Feed: send {
+    inbox: Sender[Ask],
+}
+
+/// The feed's state, moved into the task that calls `run`.
+pub opaque type Hub: send {
+    asks: Receiver[Ask],
+    epoch: String,
+    limits: Limits,
+    rows: List[Option[Arc[Bytes]]],
+    oldest: u64,
+    next: u64,
+    held: u64,
+    ending: Option[Ending],
+    slots: List[Option[Slot]],
+}
+
+/// One client's place in the feed. Dropping it frees the place.
+pub opaque type Follower: send {
+    inbox: Sender[Ask],
+    slot: u64,
+    next: u64,
+    event_max: u64,
+    answers: Receiver[Answer],
+    alive: Sender[()],
+}
+
+const EPOCH_MAX: u64 = 64
+
+const INBOX: u64 = 16
+
+/// Opens an empty feed whose first event gets the number `first`.
+///
+/// `epoch` names this sequence of events: 1 to 64 visible ASCII bytes. After a
+/// restart it may be used again only if every event published under it, from
+/// `first` to the newest, is published again unchanged and in order. Otherwise
+/// take a new epoch. Clients with an old id then get `Lost`, and never a
+/// different event under an id they know.
+pub fn open(epoch: String, first: u64, limits: Limits) -> Result[(Feed, Hub), SetupError] {
+    let raw = string.as_bytes(epoch)
+    if list.len(raw) == 0 || list.len(raw) > EPOCH_MAX {
+        return Error(Epoch)
+    }
+    for c in raw {
+        if c < 0x21 || c > 0x7e {
+            return Error(Epoch)
+        }
+    }
+    if first == 0 || first > 9223372036854775807 {
+        return Error(FirstNumber)
+    }
+    if limits.events == 0
+        || limits.bytes < limits.event_max
+        || limits.event_max == 0
+        || limits.followers == 0 {
+        return Error(Limit)
+    }
+    let mut rows: List[Option[Arc[Bytes]]] = list.with_capacity(limits.events)
+    for _ in 0u64 .. limits.events {
+        list.push(mut rows, None)
+    }
+    let mut slots: List[Option[Slot]] = list.with_capacity(limits.followers)
+    for _ in 0u64 .. limits.followers {
+        list.push(mut slots, None)
+    }
+    let (inbox, asks): (Sender[Ask], Receiver[Ask]) = channel.new(INBOX)
+    let hub = Hub(
+        asks: take asks,
+        epoch: clone(epoch),
+        limits,
+        rows: take rows,
+        oldest: first,
+        next: first,
+        held: 0,
+        ending: None,
+        slots: take slots,
+    )
+    Ok((Feed(inbox: take inbox), take hub))
+}
+
+/// Memory for the task that calls `run`: the kept events, one more event for
+/// each follower that is copying one, and the bookkeeping.
+pub fn run_bytes(limits: Limits) -> u64 noalloc {
+    let copies = int.saturating_mul(int.saturating_add(limits.followers, 2), limits.event_max)
+    let rows = int.saturating_mul(limits.events, 64)
+    let slots = int.saturating_mul(limits.followers, bytes[Slot] + bytes[Answer] + 256)
+    int.saturating_add(
+        int.saturating_add(limits.bytes, copies),
+        int.saturating_add(int.saturating_add(rows, slots), 16384),
+    )
+}
+
+/// Another handle to the same feed.
+pub fn handle(feed: Feed) -> Feed {
+    Feed(inbox: channel.sender(feed.inbox))
+}
+
+/// Serves the feed until every handle and follower is gone. Keep a handle while
+/// clients may still reconnect: a completed feed goes on answering them.
+pub fn run(take hub: Hub) waits {
+    let mut h = take hub
+    while let Ok(take ask) = channel.receive(h.asks) {
+        match ask {
+            Publish(take name, take data, take reply) => {
+                let _ = channel.try_send(reply, store_event(mut h, name, data))
+            },
+            Close(ending) => {
+                if h.ending == None {
+                    h.ending = Some(ending)
+                    wake(mut h)
+                }
+            },
+            Join(take from, take reply) => {
+                let _ = channel.try_send(reply, join(mut h, from))
+            },
+            Next(slot, wanted) => {
+                if let Some(mut place) = h.slots[slot] {
+                    place.waiting = Some(wanted)
+                }
+                answer(mut h, slot)
+            },
+        }
+    }
+}
+
+fn store_event(mut h: Hub, name: Option[String], data: Bytes) -> Result[u64, PublishError] {
+    if h.ending != None {
+        return Error(Finished)
+    }
+    let number = h.next
+    let id: Option[String] = Some("\(h.epoch).\(number)")
+    // Measured first, so a payload of line breaks cannot outgrow the limit.
+    let size = sse.event_size(name, id, data) ?=> Encoding
+    if size > h.limits.event_max {
+        return Error(Encoding(TooLarge))
+    }
+    while h.next - h.oldest == h.limits.events || size > h.limits.bytes - h.held {
+        let at = h.oldest % h.limits.events
+        if let Some(take old) = replace(mut h.rows[at], None) {
+            h.held -= list.len(old)
+        }
+        h.oldest += 1
+    }
+    let mut out = sse.buffer(size)
+    sse.event(mut out, name, id, data) ?=> Encoding
+    h.rows[number % h.limits.events] = Some(arc.new(sse.into_bytes(take out)))
+    h.held += size
+    h.next += 1
+    wake(mut h)
+    Ok(number)
+}
+
+fn wake(mut h: Hub) {
+    for slot in 0u64 .. list.len(h.slots) {
+        answer(mut h, slot)
+    }
+}
+
+// Answers a slot's open question if the feed can. A follower has at most one.
+fn answer(mut h: Hub, slot: u64) {
+    let wanted = match h.slots[slot] {
+        Some(place) => match place.waiting {
+            Some(n) => n,
+            None => return,
+        },
+        None => return,
+    }
+    let reply: Answer = if wanted < h.oldest {
+        Broke
+    } else if wanted < h.next {
+        let Some(row) = h.rows[wanted % h.limits.events] else {
+            return
+        }
+        Event(arc.share(row))
+    } else {
+        match h.ending {
+            Some(Complete) => End,
+            Some(Failed) => Broke,
+            None => return,
+        }
+    }
+    if let Some(mut place) = h.slots[slot] {
+        place.waiting = None
+        let _ = channel.try_send(place.answers, take reply)
+    }
+}
+
+// The number after `<epoch>.`, spelled as this module writes it.
+fn number_of(epoch: String, id: Bytes) -> Option[u64] noalloc {
+    let prefix = string.as_bytes(epoch)
+    let n = list.len(prefix)
+    if !list.starts_with(id, prefix) || list.len(id) < n + 2 || id[n] != b'.' {
+        return None
+    }
+    if id[n + 1] == b'0' && list.len(id) > n + 2 {
+        return None
+    }
+    for i in n + 1 .. list.len(id) {
+        if !int.is_ascii_digit(id[i]) {
+            return None
+        }
+    }
+    match int.parse_decimal_span(id, n + 1, list.len(id), 18446744073709551615) {
+        Ok(number) => Some(number),
+        Error(_) => None,
+    }
+}
+
+fn join(mut h: Hub, from: From) -> Result[Place, Refusal] {
+    let next = match from {
+        Oldest => h.oldest,
+        Newest => h.next,
+        After(id) => {
+            let Some(seen) = number_of(h.epoch, id) else {
+                return Error(Lost)
+            }
+            if seen >= h.next || seen + 1 < h.oldest {
+                return Error(Lost)
+            }
+            seen + 1
+        },
+    }
+    if next == h.next {
+        match h.ending {
+            Some(Complete) => return Error(Done),
+            Some(Failed) => return Error(Broken),
+            None => {},
+        }
+    }
+    let Some(slot) = free_slot(mut h) else {
+        return Error(Busy)
+    }
+    let (alive, watch): (Sender[()], Receiver[()]) = channel.new(1)
+    let (answers, incoming): (Sender[Answer], Receiver[Answer]) = channel.new(1)
+    h.slots[slot] = Some(Slot(alive: take watch, answers: take answers, waiting: None))
+    Ok(Place(slot, next, event_max: h.limits.event_max, answers: take incoming, alive: take alive))
+}
+
+// A slot is free once its follower is gone. That follower's last question was
+// queued before the request that reuses the slot, so it is already handled.
+fn free_slot(mut h: Hub) -> Option[u64] {
+    for i in 0u64 .. list.len(h.slots) {
+        let gone = match h.slots[i] {
+            None => true,
+            Some(place) => match channel.try_receive(place.alive) {
+                Error(Closed) => true,
+                _ => false,
+            },
+        }
+        if gone {
+            h.slots[i] = None
+            return Some(i)
+        }
+    }
+    None
+}
+
+/// Appends one event and returns its number. The event is kept, and visible to
+/// clients that reconnect, before this returns. `Encoding(TooLarge)`: the encoded
+/// event is over `event_max`. A refused event takes no number and changes nothing.
+/// `Stopped`: the hub is gone, and the event may or may not have been kept.
+pub fn publish(feed: Feed, name: Option[String], data: Bytes) -> Result[u64, PublishError] waits {
+    let (
+        reply,
+        incoming,
+    ): (Sender[Result[u64, PublishError]], Receiver[Result[u64, PublishError]]) = channel.new(1)
+    channel.send(feed.inbox, Publish(clone(name), clone(data), take reply)) ?=> |_| Stopped
+    match channel.receive(incoming) {
+        Ok(take made) => take made,
+        Error(_) => Error(Stopped),
+    }
+}
+
+/// Ends the feed. The first ending counts. Followers get the events they still
+/// miss, then the ending. Call it with `Failed` when the source of the events
+/// stops early: the hub cannot see that by itself, and clients would wait.
+///
+/// A complete HTTP body does not tell a client that the feed is complete: a
+/// server that stops, or a stream whose lease ends, closes the body in the same
+/// way. Publish a last event that says so.
+pub fn close(feed: Feed, ending: Ending) -> Result[(), PublishError] waits {
+    channel.send(feed.inbox, Close(ending)) ?=> |_| Stopped
+    Ok(())
+}
+
+/// Takes a place in the feed. Call it before the response head, where a refusal
+/// can still become a status.
+pub fn follow(feed: Feed, from: From) -> Result[Follower, Refusal] waits {
+    let (
+        reply,
+        incoming,
+    ): (Sender[Result[Place, Refusal]], Receiver[Result[Place, Refusal]]) = channel.new(1)
+    channel.send(feed.inbox, Join(clone(from), take reply)) ?=> |_| Closed
+    let made = match channel.receive(incoming) {
+        Ok(take made) => take made,
+        Error(_) => return Error(Closed),
+    }
+    let Place(slot, next, event_max, answers: take answers, alive: take alive) = (take made)?
+    Ok(Follower(
+        inbox: channel.sender(feed.inbox),
+        slot,
+        next,
+        event_max,
+        answers: take answers,
+        alive: take alive,
+    ))
+}
+
+/// Waits for the client's next event and returns its encoded bytes, or `None`
+/// after a complete feed's last event. `Cut` means the client cannot have the
+/// next event: the feed failed, dropped the event, or is gone.
+pub fn next(mut f: Follower) -> Result[Option[Bytes], Cut] waits {
+    channel.send(f.inbox, Next(f.slot, f.next)) ?=> |_| Cut()
+    match channel.receive(f.answers) {
+        Ok(Event(take row)) => {
+            f.next += 1
+            Ok(Some(std.http.copy_bytes(row)))
+        },
+        Ok(End) => Ok(None),
+        _ => Error(Cut()),
+    }
+}
+
+/// Where a request wants to start: after its `Last-Event-ID`, or at the oldest
+/// kept event without one.
+pub fn start_of(req: std.http.Request) -> From {
+    match std.http.field(req, b"last-event-id") {
+        Some(id) => After(clone(id)),
+        None => Oldest,
+    }
+}
+
+/// Streams a follower as `text/event-stream`. The connection asks for the next
+/// event only when it can send it. A client that leaves cancels the wait and
+/// frees the place. The server notices it by a connection reset or by the next
+/// write, so within one or two `Config.heartbeat_ms`. A `Cut` leaves the body
+/// incomplete. The route's `stream_bytes` must hold at least five times
+/// `event_max` and 32 KiB more.
+pub fn respond(
+    req: std.http.Request,
+    take follower: Follower,
+) -> Result[std.stream.Spec, std.http.HandlerError] {
+    let (_, state_max) = std.http.handover_limits(req)
+    let event = int.saturating_add(follower.event_max, 64)
+    let room = std.stream.Bounds(
+        event_max: event,
+        producer_bytes: int.saturating_add(
+            int.saturating_add(int.saturating_mul(event, 4), state_max),
+            4096,
+        ),
+        producer_steps: int.saturating_add(int.saturating_mul(event, 8), 65536),
+    )
+    // An owning closure cannot give its captures away; a queue of one can.
+    let (put, held): (Sender[Follower], Receiver[Follower]) = channel.new(1)
+    let _ = channel.try_send(put, take follower)
+    let driver: own[send] fn(
+        take std.stream.Seed,
+        Clock,
+        Option[Dir],
+    ) waits = fn(take seed: std.stream.Seed, _c: Clock, _d: Option[Dir]) waits {
+        if let Ok(take f) = channel.receive(held) {
+            std.stream.produce_owned(take seed, take f, next)
+        }
+    }
+    let mut spec = std.stream.spec_owned(req, 200, room, None, take driver)?
+    std.stream.header(
+        mut spec,
+        std.http.copy_bytes(b"Content-Type"),
+        std.http.copy_bytes(b"text/event-stream"),
+    )?
+    Ok(take spec)
+}

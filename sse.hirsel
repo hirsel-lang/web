@@ -100,16 +100,8 @@ fn spare(out: EventBuf) -> u64 noalloc {
     list.capacity(out.data) - list.len(out.data)
 }
 
-/// Encodes one SSE event into `out`, splitting `data` on CR, LF, and CRLF into
-/// separate `data: ` lines so payload newlines can never inject synthetic fields.
-/// Rejects CR/LF in `name`, CR/LF/NUL in `id`, non-UTF-8 `data`, and writes
-/// that would exceed `out`'s fixed capacity (leaving `out` unchanged on error).
-pub fn event(
-    mut out: EventBuf,
-    name: Option[String],
-    id: Option[String],
-    data: Bytes,
-) -> Result[(), SseError] {
+/// The encoded size of one event, after the checks that `event` makes.
+pub fn event_size(name: Option[String], id: Option[String], data: Bytes) -> Result[u64, SseError] {
     let mut size = int.saturating_add(size_for_lines(data, 6), 1)
     if let Some(value) = name {
         if !valid_field(value, false) {
@@ -126,6 +118,20 @@ pub fn event(
     if !string.is_utf8(data) {
         return Error(Utf8)
     }
+    Ok(size)
+}
+
+/// Encodes one SSE event into `out`, splitting `data` on CR, LF, and CRLF into
+/// separate `data: ` lines so payload newlines can never inject synthetic fields.
+/// Rejects CR/LF in `name`, CR/LF/NUL in `id`, non-UTF-8 `data`, and writes
+/// that would exceed `out`'s fixed capacity (leaving `out` unchanged on error).
+pub fn event(
+    mut out: EventBuf,
+    name: Option[String],
+    id: Option[String],
+    data: Bytes,
+) -> Result[(), SseError] {
+    let size = event_size(name, id, data)?
     if size > spare(out) {
         return Error(TooLarge)
     }

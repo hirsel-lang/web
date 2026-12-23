@@ -18,6 +18,20 @@ Pure-Hirsel, **zero-authority** web-layer HTTP primitives for Hirsel application
 - `buffer`, `event`, `comment`, `retry`, `encode_event`, `as_bytes`, `into_bytes` — deterministic encoder safe against newline injection in data, comments, event names, and IDs.
 - `head_defaults` — determines `text/event-stream` media-type match and missing `Cache-Control` / `X-Accel-Buffering` response header defaults.
 
+### `feed` (events that clients follow and resume)
+- `open`, `run`, `run_bytes`, `handle`, `publish`, `close` — one task keeps the newest events within `Limits` and numbers them; ids are `<epoch>.<number>`.
+- `start_of`, `follow`, `next`, `respond` — stream the feed to a client from its `Last-Event-ID`. A client that reconnects gets the next event, without a gap or a repeat, or a refusal (`Lost`) before the response head.
+- A follower holds only its position. A slow client never delays the publisher; when the event it needs has been dropped, its response ends incomplete.
+
+A response that ends normally does **not** mean that the feed is complete. A server that stops, or a stream whose lease ends, closes the body in the same way. Publish a last event that says so, and let clients reconnect until they have seen it:
+
+```hirsel
+feed.publish(events, Some("complete"), b"{}")?
+feed.close(events, Complete)?
+```
+
+After `Complete`, a client that has every event is refused with `Done`: answer 204, which stops a browser's `EventSource` from reconnecting. When the source fails, call `close(events, Failed)`: open responses then end incomplete.
+
 ### `cors` (WHATWG Fetch CORS)
 - `CorsPolicy`, `OriginPolicy`, `Request`, `Decision`, `RejectReason`, `CorsError`
 - `permissive`, `strict`, `validate_policy`, `is_preflight`, `vary_header`, `evaluate` — pure Fetch CORS policy evaluator rejecting `*` wildcard origin or exposed headers when `allow_credentials` is enabled, handling `OPTIONS` preflight and simple/actual CORS requests, echoing requested headers when credentialed `allow_any_header` is set, and emitting proper `Vary` headers.
@@ -38,6 +52,6 @@ Pure-Hirsel, **zero-authority** web-layer HTTP primitives for Hirsel application
 ```bash
 hirsel fmt --check .
 hirsel check . --locked
-hirsel test . --all --locked --rerun
+hirsel test . --all --locked --rerun --grant Tasks
 hirsel audit . --frozen
 ```

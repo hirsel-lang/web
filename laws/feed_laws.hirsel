@@ -1,0 +1,626 @@
+// Laws of `feed` through a real `std.http` server on a simulated network.
+//
+// Expected bytes are written by hand from WHATWG HTML section 9.2 (event stream
+// format, Last-Event-ID) and RFC 9112 section 7.1 (chunked coding: a body
+// without its zero chunk is incomplete).
+
+const HOUR_MS: u64 = 3600000
+
+const HEARTBEAT_MS: u64 = 1000
+
+type Site: send {
+    events: feed.Feed,
+    made: Sender[u64],
+}
+
+fn after_ms(c: Clock, ms: u64) -> u64 {
+    std.clock.deadline_after_ms(host.mono_ns(c), ms)
+}
+
+fn refusal_status(why: feed.Refusal) -> u16 {
+    match why {
+        Lost => 410,
+        Done => 204,
+        Broken => 502,
+        Busy => 503,
+        Closed => 500,
+    }
+}
+
+fn events_route(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _body: std.http.Responder,
+    site: Site,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    match feed.follow(site.events, feed.start_of(req)) {
+        Ok(take follower) => Ok(Stream(feed.respond(req, take follower)?)),
+        Error(why) => std.http.empty_reply(refusal_status(why), true),
+    }
+}
+
+type Counted: send {
+    made: Sender[u64],
+    count: u64,
+}
+
+fn counted_item(mut s: Counted) -> Result[Option[Bytes], ()] waits {
+    if s.count == 200 {
+        return Ok(None)
+    }
+    s.count += 1
+    let _ = channel.try_send(s.made, s.count)
+    Ok(Some(std.http.copy_bytes(
+        b"data: 0123456789012345678901234567890123456789012345678901234\n\n",
+    )))
+}
+
+// One client's own source, without a feed. Each item is 63 bytes.
+fn source_route(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _body: std.http.Responder,
+    site: Site,
+) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let room = std.stream.Bounds(event_max: 64, producer_bytes: 8192, producer_steps: 65536)
+    let made = channel.sender(site.made)
+    let driver: own[send] fn(
+        take std.stream.Seed,
+        Clock,
+        Option[Dir],
+    ) waits = fn(take seed: std.stream.Seed, _c: Clock, _d: Option[Dir]) waits {
+        std.stream.produce_owned(
+            take seed,
+            Counted(made: channel.sender(made), count: 0),
+            counted_item,
+        )
+    }
+    Ok(Stream(std.stream.spec_owned(req, 200, room, None, take driver)?))
+}
+
+type Job: send {
+    listener: Listener,
+    clock: Clock,
+    tasks: Tasks,
+    site: Site,
+    stop: Receiver[u64],
+}
+
+fn serve_job(take job: Job) waits {
+    let Job(listener: take listener, clock, tasks, site: take site, stop: take stop) = take job
+    let (log, _) = provide.stderr(bytes 0, None)
+    let mut listeners: List[Listener] = list.with_capacity(1)
+    list.push(mut listeners, take listener)
+    let mut routes: std.router.Builder[Site] = std.router.builder()
+    for path in ["/events", "/source"] {
+        let mut route = std.router.raw(
+            if path == "/events" {
+                events_route
+            } else {
+                source_route
+            },
+        )
+        route.stream_bytes = Some(131072)
+        result.unwrap(std.router.add(mut routes, "GET", path, take route))
+    }
+    let mut cfg = std.http.defaults()
+    cfg.sockets_max = 8
+    cfg.http_max = 8
+    cfg.conns_max = 8
+    cfg.ip_sockets_max = 8
+    cfg.refuse_max = 1
+    cfg.streams_max = 4
+    cfg.out_cap = 512
+    cfg.write_ms = HOUR_MS
+    cfg.heartbeat_ms = HEARTBEAT_MS
+    cfg.lease = result.unwrap(std.stream.lease(HOUR_MS))
+    let make: scoped[view] fn() -> Site = fn() -> Site {
+        Site(events: feed.handle(site.events), made: channel.sender(site.made))
+    }
+    result
+        .unwrap(std.http.serve_with_factory(
+        take listeners,
+        clock,
+        tasks,
+        log,
+        take cfg,
+        result.unwrap(std.router.build(take routes)),
+        4096,
+        make,
+        Some(take stop),
+    ))
+}
+
+type Server {
+    address: Addr,
+    stop: Sender[u64],
+    done: Task[()],
+    made: Receiver[u64],
+}
+
+fn start(n: Net, c: Clock, tasks: Tasks, events: feed.Feed) -> Server waits {
+    let (take listener, address) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let (stop, stopped): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let (count, made): (Sender[u64], Receiver[u64]) = channel.new(256)
+    let done = task.spawn(
+        tasks,
+        bytes 8388608,
+        Job(
+            listener: take listener,
+            clock: c,
+            tasks,
+            site: Site(events: feed.handle(events), made: take count),
+            stop: take stopped,
+        ),
+        serve_job,
+    )
+    Server(address, stop: take stop, done: take done, made: take made)
+}
+
+// Stops the server with one second to finish, and joins it.
+fn halt(take server: Server, c: Clock) waits {
+    let Server(address: _, stop: take stop, done: take done, made: _) = take server
+    let end = after_ms(c, 1000)
+    result.unwrap(channel.send(stop, end))
+    result.unwrap(task.join(take done))
+    assert(host.mono_ns(c) <= end)
+}
+
+type Client {
+    input: ReadHalf,
+    output: WriteHalf,
+    wire: Bytes,
+    status: u16,
+    body: u64,
+    until: Until,
+}
+
+fn ask(n: Net, c: Clock, server: Server, path: String, id: String) -> Client waits {
+    let until = At(c, after_ms(c, 60000))
+    let (take input, take output) = net.split(result.unwrap(host.connect(n, server.address, until)))
+    let mut from = take input
+    let mut to = take output
+    let line = if id == "" {
+        ""
+    } else {
+        "Last-Event-ID: \(id)\r\n"
+    }
+    let text = "GET \(path) HTTP/1.1\r\nHost: a\r\n\(line)\r\n"
+    let raw = string.as_bytes(text)
+    let mut at: u64 = 0
+    while at < list.len(raw) {
+        at += result.unwrap(host.send_pair(mut to, list.slice(raw, at, list.len(raw)), b"", until))
+    }
+    let mut wire: Bytes = list.with_capacity(65536)
+    let mut head = std.http1.head()
+    while std.http1.response(wire, mut head) == Partial {
+        assert(result.unwrap(host.recv_bounded(mut from, mut wire, 1, until)) == 1)
+    }
+    Client(
+        input: take from,
+        output: take to,
+        wire: take wire,
+        status: head.status,
+        body: head.end,
+        until,
+    )
+}
+
+// Reads until the body holds `want` bytes.
+fn read_body(mut client: Client, want: u64) waits {
+    while list.len(client.wire) < client.body + want {
+        let room = client.body + want - list.len(client.wire)
+        assert(
+            result.unwrap(host.recv_bounded(mut client.input, mut client.wire, room, client.until))
+                > 0,
+        )
+    }
+}
+
+fn read_all(mut client: Client) waits {
+    loop {
+        match host.recv_bounded(mut client.input, mut client.wire, 4096, client.until) {
+            Ok(0) => return,
+            Ok(_) => {},
+            Error(TimedOut) => fail("the server left the connection open"),
+            Error(_) => return,
+        }
+    }
+}
+
+fn body(client: Client) -> View[Bytes] in client {
+    list.slice(client.wire, client.body, list.len(client.wire))
+}
+
+fn limits(events: u64) -> feed.Limits {
+    feed.Limits(events, bytes: events * 64, event_max: 64, followers: 2)
+}
+
+fn with_feed(tasks: Tasks, first: u64, room: feed.Limits) -> (feed.Feed, Task[()]) {
+    let (take events, take hub) = result.unwrap(feed.open("run", first, room))
+    let done = task.spawn(tasks, bytes feed.run_bytes(room), take hub, feed.run)
+    (take events, take done)
+}
+
+fn drive(take input: std.sim.world.World) waits {
+    let mut world = take input
+    std.sim.world.run(mut world)
+}
+
+fn wire(take port: Served[NetOp], c: Clock, tasks: Tasks, n: Net) waits {
+    let cfg = std.sim.net.Config(queue_bytes: 256, fragment_bytes: 7, latency_ns: 0)
+    let mut plan = std.sim.world.plan(1)
+    let _ = std.sim.net.serve(tasks, n, std.sim.net.new(cfg), mut plan, c, take port)
+}
+
+fn simulated(tasks: Tasks, law: scoped fn(Net, Clock, Tasks) waits) waits {
+    let (take world, c) = std.sim.world.new(1, 0, 0)
+    let (n, take port) = provide.net(bytes 65536)
+    let driver = task.spawn(tasks, bytes 65536, take world, drive)
+    let network = task.spawn(tasks, bytes 4194304, take port, c, tasks, n, wire)
+    law(n, c, tasks)
+    result.unwrap(task.join(take network))
+    result.unwrap(task.join(take driver))
+}
+
+// "19" is 25, the length of each event below.
+const ONE: String = "19\r\nid: run.1\ndata: first..\n\n\r\n"
+
+const TWO: String = "19\r\nid: run.2\ndata: second.\n\n\r\n"
+
+const THREE: String = "19\r\nid: run.3\ndata: third..\n\n\r\n"
+
+fn say(events: feed.Feed, text: Bytes) waits {
+    let _ = result.unwrap(feed.publish(events, None, text))
+}
+
+// The last id whose event is whole in `seen`: the browser's rule, WHATWG 9.2.6.
+fn last_seen(seen: Bytes) -> String {
+    let mut id = ""
+    for (
+        line,
+        name,
+    ) in [("id: run.1\ndata: first..\n\n", "run.1"), ("id: run.2\ndata: second.\n\n", "run.2")] {
+        if list.find_slice(seen, string.as_bytes(line)) != None {
+            id = clone(name)
+        }
+    }
+    id
+}
+
+// A client is cut after every byte of the first two events. The third arrives
+// while it is away.
+fn resume_everywhere(n: Net, c: Clock, tasks: Tasks) waits {
+    let size = string.byte_len(ONE)
+    for cut in 0u64 .. 2 * size + 1 {
+        let (take events, take hub) = with_feed(tasks, 1, limits(8))
+        let server = start(n, c, tasks, events)
+        say(events, b"first..")
+        let mut gone = ask(n, c, server, "/events", "")
+        assert(gone.status == 200)
+        say(events, b"second.")
+        read_body(mut gone, cut)
+        let id = last_seen(body(gone))
+        drop(take gone)
+        let mut back = ask(n, c, server, "/events", id)
+        say(events, b"third..")
+        result.unwrap(feed.close(events, Complete))
+        read_all(mut back)
+        let want = if id == "" {
+            "\(ONE)\(TWO)\(THREE)0\r\n\r\n"
+        } else if id == "run.1" {
+            "\(TWO)\(THREE)0\r\n\r\n"
+        } else {
+            "\(THREE)0\r\n\r\n"
+        }
+        assert(body(back) == string.as_bytes(want))
+        drop(take back)
+        halt(take server, c)
+        drop(take events)
+        result.unwrap(task.join(take hub))
+    }
+}
+
+@test
+fn a_client_cut_at_any_byte_resumes_without_gap_or_repeat(tasks: Tasks) waits {
+    simulated(tasks, resume_everywhere)
+}
+
+fn resume_refusals(n: Net, c: Clock, tasks: Tasks) waits {
+    let (take events, take hub) = with_feed(tasks, 57, limits(2))
+    let server = start(n, c, tasks, events)
+    for text in ["a", "b", "c"] {
+        say(events, string.as_bytes(text))
+    }
+    // 57 is gone; 58 and 59 are kept.
+    for (
+        id,
+        status,
+    ) in [
+        ("run.57", 200u16),
+        ("run.58", 200u16),
+        ("run.59", 200u16),
+        ("run.56", 410u16),
+        ("run.0", 410u16),
+        ("run.60", 410u16),
+        ("run.058", 410u16),
+        ("run.+58", 410u16),
+        ("run.58x", 410u16),
+        ("run.", 410u16),
+        ("run58", 410u16),
+        ("other.58", 410u16),
+        ("run.18446744073709551615", 410u16),
+        ("run.18446744073709551674", 410u16),
+    ] {
+        let client = ask(n, c, server, "/events", id)
+        if client.status != status {
+            fail("\(id) gave \(client.status)")
+        }
+    }
+    halt(take server, c)
+    drop(take events)
+    result.unwrap(task.join(take hub))
+}
+
+@test
+fn an_id_the_feed_cannot_continue_is_refused_before_the_head(tasks: Tasks) waits {
+    simulated(tasks, resume_refusals)
+}
+
+// The slow client takes the head and then nothing. The hub's memory limit has
+// room for the kept events only, so holding more for that client would fail it.
+fn slow_client(n: Net, c: Clock, tasks: Tasks) waits {
+    let (take events, take hub) = with_feed(tasks, 1, limits(4))
+    let server = start(n, c, tasks, events)
+    let mut slow = ask(n, c, server, "/events", "")
+    assert(slow.status == 200)
+    let began = host.mono_ns(c)
+    say(events, b"0123456789")
+    read_body(mut slow, 1)
+    for _ in 0u64 .. 500 {
+        say(events, b"0123456789")
+    }
+    // No clock wait stood between the publisher and the stalled client.
+    assert(host.mono_ns(c) == began)
+    read_all(mut slow)
+    let got = body(slow)
+    let mut at: u64 = 0
+    let mut number: u64 = 0
+    while at < list.len(got) {
+        number += 1
+        let event = "id: run.\(number)\ndata: 0123456789\n\n"
+        let size = string.byte_len(event)
+        let chunk = "\(size:x)\r\n\(event)\r\n"
+        let end = at + string.byte_len(chunk)
+        assert(end <= list.len(got) && list.slice(got, at, end) == string.as_bytes(chunk))
+        at = end
+    }
+    // Whole events from the first on, then a cut without the zero chunk.
+    if number == 0 || number >= 100 {
+        fail("the slow client got \(number) events")
+    }
+    drop(take slow)
+    let refused = ask(n, c, server, "/events", "run.\(number)")
+    assert(refused.status == 410)
+    drop(take refused)
+    halt(take server, c)
+    drop(take events)
+    result.unwrap(task.join(take hub))
+}
+
+@test
+fn a_slow_client_is_cut_and_told_instead_of_buffered(tasks: Tasks) waits {
+    simulated(tasks, slow_client)
+}
+
+fn made_so_far(server: Server) -> u64 {
+    let mut last: u64 = 0
+    while let Ok(n) = channel.try_receive(server.made) {
+        last = n
+    }
+    last
+}
+
+// docs/spec/http.md section 2: two credits, returned when an item is written.
+fn slow_source(n: Net, c: Clock, tasks: Tasks) waits {
+    let (take events, take hub) = with_feed(tasks, 1, limits(1))
+    let server = start(n, c, tasks, events)
+    let mut client = ask(n, c, server, "/source", "")
+    host.sleep_until(c, after_ms(c, 1000))
+    let first = made_so_far(server)
+    // At most the link's 256 bytes and two items can wait: 256 / 63 + 1 + 2.
+    assert(first > 0 && first <= 7)
+    host.sleep_until(c, after_ms(c, 1000))
+    assert(made_so_far(server) == 0)
+    read_all(mut client)
+    // 200 chunks of 2 + 2 + 63 + 2 bytes, then the zero chunk.
+    assert(made_so_far(server) == 200 && list.len(body(client)) == 200 * 69 + 5)
+    drop(take client)
+    halt(take server, c)
+    drop(take events)
+    result.unwrap(task.join(take hub))
+}
+
+@test
+fn a_source_waits_for_its_slow_client(tasks: Tasks) waits {
+    simulated(tasks, slow_source)
+}
+
+// Two places. Nothing is published, so only a disconnect can free one. A client
+// that has sent its request may close its sending side and go on reading, so the
+// server learns from the next heartbeat that nobody reads.
+fn leaving_clients(n: Net, c: Clock, tasks: Tasks) waits {
+    let (take events, take hub) = with_feed(tasks, 1, limits(4))
+    let server = start(n, c, tasks, events)
+    let stays = ask(n, c, server, "/events", "")
+    for round in 0u64 .. 12 {
+        let leaves = ask(n, c, server, "/events", "")
+        if leaves.status != 200 {
+            fail("round \(round): the place of the client before is still taken")
+        }
+        let third = ask(n, c, server, "/events", "")
+        assert(third.status == 503)
+        drop(take third)
+        drop(take leaves)
+        host.sleep_until(c, after_ms(c, 2 * HEARTBEAT_MS))
+    }
+    drop(take stays)
+    halt(take server, c)
+    drop(take events)
+    result.unwrap(task.join(take hub))
+}
+
+@test
+fn a_client_that_leaves_ends_the_work_behind_it(tasks: Tasks) waits {
+    simulated(tasks, leaving_clients)
+}
+
+fn endings(n: Net, c: Clock, tasks: Tasks) waits {
+    for (ending, tail, later) in [(feed.Failed, "", 502u16), (feed.Complete, "0\r\n\r\n", 204u16)] {
+        let (take events, take hub) = with_feed(tasks, 1, limits(8))
+        let server = start(n, c, tasks, events)
+        say(events, b"first..")
+        let mut client = ask(n, c, server, "/events", "")
+        read_body(mut client, string.byte_len(ONE))
+        say(events, b"second.")
+        result.unwrap(feed.close(events, ending))
+        assert(feed.publish(events, None, b"late") == Error(Finished))
+        read_all(mut client)
+        assert(body(client) == string.as_bytes("\(ONE)\(TWO)\(tail)"))
+        drop(take client)
+        let again = ask(n, c, server, "/events", "run.2")
+        assert(again.status == later)
+        drop(take again)
+        // A client that missed the last event still gets it and the ending.
+        let mut missed = ask(n, c, server, "/events", "run.1")
+        read_all(mut missed)
+        assert(body(missed) == string.as_bytes("\(TWO)\(tail)"))
+        drop(take missed)
+        halt(take server, c)
+        drop(take events)
+        result.unwrap(task.join(take hub))
+    }
+}
+
+@test
+fn a_failure_after_the_first_bytes_is_never_a_normal_end(tasks: Tasks) waits {
+    simulated(tasks, endings)
+}
+
+// One stream waits for an event and one is stalled in a write.
+fn stop_and_restart(n: Net, c: Clock, tasks: Tasks) waits {
+    let (take events, take hub) = with_feed(tasks, 1, limits(64))
+    let server = start(n, c, tasks, events)
+    say(events, b"first..")
+    let mut waits_on = ask(n, c, server, "/events", "")
+    read_body(mut waits_on, string.byte_len(ONE))
+    let stalled = ask(n, c, server, "/source", "")
+    halt(take server, c)
+    read_all(mut waits_on)
+    assert(body(waits_on) == string.as_bytes("\(ONE)0\r\n\r\n"))
+    drop(take waits_on)
+    drop(take stalled)
+    say(events, b"second.")
+    let next = start(n, c, tasks, events)
+    let mut back = ask(n, c, next, "/events", "run.1")
+    say(events, b"third..")
+    result.unwrap(feed.close(events, Complete))
+    read_all(mut back)
+    assert(body(back) == string.as_bytes("\(TWO)\(THREE)0\r\n\r\n"))
+    drop(take back)
+    halt(take next, c)
+    drop(take events)
+    result.unwrap(task.join(take hub))
+}
+
+@test
+fn a_stop_ends_open_streams_and_the_next_server_continues_them(tasks: Tasks) waits {
+    simulated(tasks, stop_and_restart)
+}
+
+// The process is gone and with it the hub. The events are published again from
+// the application's own store, or the sequence starts again.
+fn hub_restart(n: Net, c: Clock, tasks: Tasks) waits {
+    for (epoch, status) in [("run", 200u16), ("run-b", 410u16)] {
+        let room = limits(8)
+        let (take events, take hub) = result.unwrap(feed.open(epoch, 1, room))
+        let done = task.spawn(tasks, bytes feed.run_bytes(room), take hub, feed.run)
+        let server = start(n, c, tasks, events)
+        for text in ["first..", "second.", "third.."] {
+            say(events, string.as_bytes(text))
+        }
+        result.unwrap(feed.close(events, Complete))
+        let mut back = ask(n, c, server, "/events", "run.1")
+        assert(back.status == status)
+        read_all(mut back)
+        if status == 200 {
+            assert(body(back) == string.as_bytes("\(TWO)\(THREE)0\r\n\r\n"))
+        }
+        drop(take back)
+        halt(take server, c)
+        drop(take events)
+        result.unwrap(task.join(take done))
+    }
+}
+
+@test
+fn a_restarted_feed_continues_its_history_or_says_it_is_lost(tasks: Tasks) waits {
+    simulated(tasks, hub_restart)
+}
+
+// One hub is cancelled. The other has too little memory and fails while a
+// publisher waits for its answer.
+fn hub_gone(n: Net, c: Clock, tasks: Tasks) waits {
+    for cancelled in [true, false] {
+        let room = feed.Limits(events: 8, bytes: 32768, event_max: 16384, followers: 2)
+        let (take events, take hub) = result.unwrap(feed.open("run", 1, room))
+        let memory: u64 = if cancelled {
+            feed.run_bytes(room)
+        } else {
+            12288
+        }
+        let done = task.spawn(tasks, bytes memory, take hub, feed.run)
+        let server = start(n, c, tasks, events)
+        say(events, b"first..")
+        let mut client = ask(n, c, server, "/events", "")
+        read_body(mut client, string.byte_len(ONE))
+        if cancelled {
+            let _ = std.task.cancel_join(take done)
+        } else {
+            let large = list.filled(16000, b'x')
+            assert(feed.publish(events, None, large) == Error(Stopped))
+            if let Ok(()) = task.join(take done) {
+                fail("the hub had memory for the event")
+            }
+        }
+        read_all(mut client)
+        assert(body(client) == string.as_bytes(ONE))
+        drop(take client)
+        assert(feed.publish(events, None, b"late") == Error(Stopped))
+        let again = ask(n, c, server, "/events", "run.1")
+        assert(again.status == 500)
+        drop(take again)
+        halt(take server, c)
+    }
+}
+
+@test
+fn nobody_waits_for_a_hub_that_is_gone(tasks: Tasks) waits {
+    simulated(tasks, hub_gone)
+}
+
+// Hand count: "id: run.1" and "data: " with their ends are 17 bytes, the blank
+// line 1. A payload of n line breaks has n + 1 data lines of 7 bytes.
+@test
+fn an_event_over_the_limit_is_refused_and_takes_no_number(tasks: Tasks) waits {
+    let (take events, take hub) = with_feed(tasks, 1, limits(2))
+    let mut breaks: Bytes = list.new()
+    for _ in 0u64 .. 7 {
+        list.push(mut breaks, b'\n')
+    }
+    assert(feed.publish(events, None, list.filled(47, b'x')) == Error(Encoding(TooLarge)))
+    assert(feed.publish(events, None, breaks) == Error(Encoding(TooLarge)))
+    assert(feed.publish(events, None, list.filled(46, b'x')) == Ok(1))
+    drop(take events)
+    result.unwrap(task.join(take hub))
+}
