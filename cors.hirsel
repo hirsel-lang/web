@@ -430,3 +430,57 @@ pub fn evaluate(policy: CorsPolicy, req: Request) -> Result[Decision, CorsError]
     list.push(mut headers, (string.from("Vary"), string.from(VARY_PREFLIGHT)))
     Ok(PreflightAllowed(headers: take headers))
 }
+
+// The field's value. A repeated or non-UTF-8 field reads as empty, which no
+// policy allows.
+fn single(req: std.http.Request, name: Bytes) -> Option[String] {
+    let Some(value) = std.http.field_at(req, name, 0) else {
+        return None
+    }
+    if let Some(_) = std.http.field_at(req, name, 1) {
+        return Some(string.new())
+    }
+    match string.from_utf8(std.http.copy_bytes(value)) {
+        Ok(take text) => Some(take text),
+        Error(_) => Some(string.new()),
+    }
+}
+
+/// The parts of an HTTP request that `evaluate` needs.
+pub fn request_of(req: std.http.Request) -> Request {
+    Request(
+        method: result.unwrap(string.from_utf8(std.http.copy_bytes(std.http.method(req)))),
+        origin: single(req, b"origin"),
+        access_control_request_method: single(req, b"access-control-request-method"),
+        access_control_request_headers: single(req, b"access-control-request-headers"),
+    )
+}
+
+/// Adds the decision's fields to `reply`. A rejected request gets only `Vary`,
+/// so a browser withholds the response from the page.
+pub fn add_headers(
+    mut reply: std.http.Response,
+    policy: CorsPolicy,
+    decision: Decision,
+) -> Result[(), std.http.ResponseError] {
+    match decision {
+        PreflightAllowed(headers) | SimpleAllowed(headers) => {
+            for (name, value) in headers {
+                std.http.header(
+                    mut reply,
+                    std.http.copy_bytes(string.as_bytes(name)),
+                    std.http.copy_bytes(string.as_bytes(value)),
+                )?
+            }
+        },
+        PreflightRejected(vary, ..) | SimpleRejected(vary, ..) => {
+            std.http.header(mut reply, b"Vary", std.http.copy_bytes(string.as_bytes(vary)))?
+        },
+        NotCors => {
+            if let Some(vary) = vary_header(policy) {
+                std.http.header(mut reply, b"Vary", std.http.copy_bytes(string.as_bytes(vary)))?
+            }
+        },
+    }
+    Ok(())
+}

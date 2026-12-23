@@ -1,0 +1,427 @@
+// Laws of `websocket` and `cors` through a real `std.http` server, on the
+// simulated network of the feed laws. Its link holds 256 bytes each way.
+//
+// Expected bytes are written by hand from RFC 6455 section 5.2 (frames) and
+// section 7.4.1 (close codes) and from WHATWG Fetch section 3.2 (CORS).
+
+const BEAT_MS: u64 = 400
+
+const PATIENCE_MS: u64 = 5000
+
+// With its two header bytes, one message is 64 bytes on the wire.
+const MESSAGE: String = "01234567890123456789012345678901234567890123456789012345678901"
+
+type Work: send {
+    clock: Clock,
+    tasks: Tasks,
+    made: Sender[u64],
+    ended: Sender[(web_socket.websocket.End, bool)],
+}
+
+type Numbers: send {
+    count: u64,
+    last: u64,
+    made: Sender[u64],
+    quiet: Receiver[()],
+    // Closes when the source is gone.
+    alive: Sender[()],
+}
+
+// Makes messages up to `last`, then waits for something that never comes, or
+// ends after 200.
+fn next_number(mut s: Numbers) -> Result[Option[Bytes], ()] waits {
+    if s.count == s.last {
+        if s.last == 200 {
+            return Ok(None)
+        }
+        let _ = channel.receive(s.quiet)
+        return Error(())
+    }
+    s.count += 1
+    let _ = channel.try_send(s.made, s.count)
+    Ok(Some(std.http.copy_bytes(string.as_bytes(MESSAGE))))
+}
+
+fn numbers_session(take hand: std.upgrade.Taken, take job: (u64, Work)) waits {
+    let (last, take work) = take job
+    let mut started: std.upgrade.Started[()] = result.unwrap(std.upgrade.start(take hand))
+    let (_hold, quiet): (Sender[()], Receiver[()]) = channel.new(1)
+    let (alive, gone): (Sender[()], Receiver[()]) = channel.new(1)
+    let end = web_socket.websocket.push(
+        work.tasks,
+        work.clock,
+        mut started.socket,
+        web_socket.websocket.Limits(message_max: 128, heartbeat_ms: BEAT_MS, write_ms: PATIENCE_MS),
+        16384,
+        Numbers(
+            count: 0,
+            last,
+            made: channel.sender(work.made),
+            quiet: take quiet,
+            alive: take alive,
+        ),
+        next_number,
+    )
+    let joined = match channel.try_receive(gone) {
+        Error(Closed) => true,
+        _ => false,
+    }
+    let _ = channel.try_send(work.ended, (end, joined))
+}
+
+fn numbers_route(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _body: std.http.Responder,
+    _state: (),
+) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let last = if std.http.path(req) == b"/many" {
+        200u64
+    } else {
+        0
+    }
+    std.http.websocket_upgrade(req, std.http_origin.native_origin(), None, 65536, Context(last))
+}
+
+fn policy() -> cors.CorsPolicy {
+    let mut p = cors.strict(["https://app.example"], ["GET", "PUT"], ["Content-Type"])
+    p.allow_credentials = true
+    p
+}
+
+fn cors_route(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _body: std.http.Responder,
+    _state: (),
+) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let rules = policy()
+    let Ok(decision) = cors.evaluate(rules, cors.request_of(req)) else {
+        return std.http.empty_reply(400, true)
+    }
+    let mut reply = match decision {
+        PreflightAllowed(..) => std.http.response(204, list.new(), true)?,
+        PreflightRejected(..) => std.http.response(403, list.new(), true)?,
+        _ => std.http.response(200, b"content", true)?,
+    }
+    cors.add_headers(mut reply, rules, decision)?
+    Ok(Reply(take reply))
+}
+
+type Hosting: send {
+    listener: Listener,
+    work: Work,
+    stop: Receiver[u64],
+}
+
+fn copy_work(work: Work) -> Work {
+    Work(
+        clock: work.clock,
+        tasks: work.tasks,
+        made: channel.sender(work.made),
+        ended: channel.sender(work.ended),
+    )
+}
+
+fn host_job(take job: Hosting) waits {
+    let Hosting(listener: take listener, work: take work, stop: take stop) = take job
+    let (log, _) = provide.stderr(bytes 0, None)
+    let mut listeners: List[Listener] = list.with_capacity(1)
+    list.push(mut listeners, take listener)
+    let mut routes: std.router.Builder[()] = std.router.builder()
+    for path in ["/many", "/silent"] {
+        let mut route = std.router.raw(numbers_route)
+        route.upgrade_bytes = Some(65536)
+        result.unwrap(std.router.add(mut routes, "GET", path, take route))
+    }
+    for method in ["GET", "OPTIONS"] {
+        result.unwrap(std.router.add(mut routes, method, "/shared", std.router.raw(cors_route)))
+    }
+    let mut cfg = std.http.defaults()
+    cfg.sockets_max = 4
+    cfg.http_max = 4
+    cfg.conns_max = 4
+    cfg.ip_sockets_max = 4
+    cfg.refuse_max = 1
+    cfg.upgrades_max = 1
+    let plan: scoped[view] fn() -> std.http.ConnectionPlan[
+        (),
+        Work,
+    ] = fn() -> std.http.ConnectionPlan[(), Work] {
+        std.http.ConnectionPlan(state: (), retire: Some(copy_work(work)))
+    }
+    result
+        .unwrap(std.http.serve_with_connection_plan(
+        take listeners,
+        work.clock,
+        work.tasks,
+        log,
+        take cfg,
+        result.unwrap(std.router.build(take routes)),
+        0,
+        plan,
+        fn(_state: (), _end: std.http.RequestEnd) {},
+        fn(_held: Work) -> bool {
+            false
+        },
+        fn(take _held: Work) {},
+        fn(last: u64, held: Option[Work]) -> Option[std.upgrade.Session[(u64, Work)]] {
+            let Some(work) = view held else {
+                return None
+            }
+            Some(std.upgrade.Session(state: (last, copy_work(work)), run: numbers_session))
+        },
+        Some(take stop),
+    ))
+}
+
+type Hosted {
+    address: Addr,
+    stop: Sender[u64],
+    done: Task[()],
+    made: Receiver[u64],
+    ended: Receiver[(web_socket.websocket.End, bool)],
+}
+
+fn open_host(n: Net, c: Clock, tasks: Tasks) -> Hosted waits {
+    let (take listener, address) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let (stop, stopped): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let (count, made): (Sender[u64], Receiver[u64]) = channel.new(256)
+    let (
+        end,
+        ended,
+    ): (
+        Sender[(web_socket.websocket.End, bool)],
+        Receiver[(web_socket.websocket.End, bool)],
+    ) = channel.new(4)
+    let done = task.spawn(
+        tasks,
+        bytes 8388608,
+        Hosting(
+            listener: take listener,
+            work: Work(clock: c, tasks, made: take count, ended: take end),
+            stop: take stopped,
+        ),
+        host_job,
+    )
+    Hosted(address, stop: take stop, done: take done, made: take made, ended: take ended)
+}
+
+fn close_host(take server: Hosted, c: Clock) waits {
+    let Hosted(stop: take stop, done: take done, ..) = take server
+    result.unwrap(channel.send(stop, after_ms(c, 1000)))
+    result.unwrap(task.join(take done))
+}
+
+fn send_raw(mut client: Client, raw: Bytes) waits {
+    let mut at: u64 = 0
+    while at < list.len(raw) {
+        at += result
+            .unwrap(host.send_pair(
+            mut client.output,
+            list.slice(raw, at, list.len(raw)),
+            b"",
+            client.until,
+        ))
+    }
+}
+
+fn exchange(n: Net, c: Clock, address: Addr, request: String) -> Client waits {
+    let until = At(c, after_ms(c, 60000))
+    let (take input, take output) = net.split(result.unwrap(host.connect(n, address, until)))
+    let mut client = Client(
+        input: take input,
+        output: take output,
+        wire: list.with_capacity(65536),
+        status: 0,
+        body: 0,
+        until,
+    )
+    send_raw(mut client, string.as_bytes(request))
+    let mut head = std.http1.head()
+    while std.http1.response(client.wire, mut head) == Partial {
+        assert(result.unwrap(host.recv_bounded(mut client.input, mut client.wire, 1, until)) == 1)
+    }
+    client.status = head.status
+    client.body = head.end
+    take client
+}
+
+fn connect_to(n: Net, c: Clock, server: Hosted, path: String) -> Client waits {
+    let client = exchange(
+        n,
+        c,
+        server
+            .address, "GET \(path) HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+    )
+    assert(client.status == 101)
+    take client
+}
+
+fn ends_with(server: Hosted, c: Clock, ms: u64, want: web_socket.websocket.End) waits {
+    match channel.receive_until(server.ended, At(c, after_ms(c, ms))) {
+        Ok((end, joined)) => assert(end == want && joined),
+        Error(_) => fail("the session is still open"),
+    }
+}
+
+fn newest(server: Hosted) -> u64 {
+    let mut last: u64 = 0
+    while let Ok(n) = channel.try_receive(server.made) {
+        last = n
+    }
+    last
+}
+
+fn slow_sockets(n: Net, c: Clock, tasks: Tasks) waits {
+    let server = open_host(n, c, tasks)
+    for reads in [true, false] {
+        let mut client = connect_to(n, c, server, "/many")
+        host.sleep_until(c, after_ms(c, PATIENCE_MS / 2))
+        // Four messages fill the link. One is being sent, one waits and one
+        // has just been made.
+        let ahead = newest(server)
+        assert(ahead > 0 && ahead <= 7)
+        if reads {
+            read_all(mut client)
+            let got = body(client)
+            assert(list.len(got) == 200 * 64 + 4)
+            for i in 0u64 .. 200 {
+                assert(list.slice(got, i * 64, i * 64 + 2) == b"\x81\x3e")
+                assert(list.slice(got, i * 64 + 2, i * 64 + 64) == string.as_bytes(MESSAGE))
+            }
+            assert(list.slice(got, 12800, 12804) == b"\x88\x02\x03\xe8")
+            ends_with(server, c, 1, Finished)
+            assert(newest(server) == 200)
+        } else {
+            ends_with(server, c, PATIENCE_MS, Slow)
+            assert(newest(server) == 0)
+        }
+        drop(take client)
+    }
+    close_host(take server, c)
+}
+
+/// bug: messages pile up in memory behind a client that does not read, or the
+/// source goes on after that client was given up.
+@test
+fn a_slow_websocket_client_holds_back_the_source_and_is_then_cut(tasks: Tasks) waits {
+    simulated(tasks, slow_sockets)
+}
+
+fn without_pings(wire: Bytes) -> Bytes {
+    let mut kept: Bytes = list.new()
+    let mut at: u64 = 0
+    while at < list.len(wire) {
+        let end = at + 2 + int.widen(wire[at + 1])
+        if wire[at] != 0x89 {
+            list.append(mut kept, list.slice(wire, at, end))
+        }
+        at = end
+    }
+    take kept
+}
+
+fn leaving_sockets(n: Net, c: Clock, tasks: Tasks) waits {
+    let server = open_host(n, c, tasks)
+    // One place, and a source that never says anything.
+    for _ in 0u64 .. 4 {
+        drop(connect_to(n, c, server, "/silent"))
+        ends_with(server, c, 2 * BEAT_MS + 10, Left)
+    }
+    let mut polite = connect_to(n, c, server, "/silent")
+    // A Ping that says "hi", then a Close with 1000, both under a zero mask.
+    send_raw(mut polite, b"\x89\x82\x00\x00\x00\x00hi\x88\x82\x00\x00\x00\x00\x03\xe8")
+    read_all(mut polite)
+    // The Pong and the Close, after any idle Pings.
+    assert(without_pings(body(polite)) == b"\x8a\x02hi\x88\x02\x03\xe8")
+    ends_with(server, c, 1, Left)
+    drop(take polite)
+    let mut stopped = connect_to(n, c, server, "/silent")
+    let Hosted(stop: take stop, done: take done, ended: take ended, ..) = take server
+    result.unwrap(channel.send(stop, after_ms(c, 1000)))
+    read_all(mut stopped)
+    // A Close with 1001.
+    assert(without_pings(body(stopped)) == b"\x88\x02\x03\xe9")
+    result.unwrap(task.join(take done))
+    match channel.try_receive(ended) {
+        Ok((end, joined)) => assert(end == Stopped && joined),
+        Error(_) => fail("the session never ended"),
+    }
+}
+
+/// bug: the work behind a WebSocket outlives a client that left, or a server
+/// that stopped, and its place is never free again.
+@test
+fn a_websocket_that_closes_ends_the_work_behind_it(tasks: Tasks) waits {
+    simulated(tasks, leaving_sockets)
+}
+
+const ALLOW: String = "\r\nAccess-Control-Allow-Origin: https://app.example\r\n"
+
+const SECRET: String = "\r\nAccess-Control-Allow-Credentials: true\r\n"
+
+const ANY: String = "\r\nAccess-Control-Allow-"
+
+fn shares(n: Net, c: Clock, tasks: Tasks) waits {
+    let server = open_host(n, c, tasks)
+    let origin = "\r\nOrigin: https://app.example"
+    let put = "\r\nAccess-Control-Request-Method: PUT"
+    let kind = "\r\nAccess-Control-Request-Headers: content-type"
+    // Request line and fields, status, what the answer has and what it has not.
+    let rows: List[
+        (String, u16, List[String], List[String]),
+    ] = [
+        ("GET\(origin)", 200, [ALLOW, SECRET, "\r\nVary: Origin\r\n"], []),
+        ("GET", 200, ["\r\nVary: Origin\r\n"], [ANY]),
+        ("GET\r\nOrigin: https://other.example", 200, ["\r\nVary: Origin\r\n"], [ANY]),
+        ("GET\(origin)\r\nOrigin: https://other.example", 400, [], [ANY]),
+        (
+            "OPTIONS\(origin)\(put)\(kind)",
+            204,
+            [
+                ALLOW,
+                SECRET,
+                "\r\nAccess-Control-Allow-Methods: GET, PUT\r\n",
+                "\r\nAccess-Control-Allow-Headers: Content-Type\r\n",
+            ],
+            ["content"],
+        ),
+        ("OPTIONS\r\nOrigin: https://other.example\(put)", 403, ["\r\nVary: Origin"], [ANY]),
+        ("OPTIONS\(origin)\r\nAccess-Control-Request-Method: DELETE", 403, [], [ANY]),
+        ("OPTIONS\(origin)\(put)\r\nAccess-Control-Request-Headers: x-other", 403, [], [ANY]),
+    ]
+    for (asked, status, has, lacks) in rows {
+        let cut = option.unwrap_or(string.find(asked, 0, "\r\n"), string.byte_len(asked))
+        let method = string.slice(asked, 0, cut)
+        let fields = string.slice(asked, cut, string.byte_len(asked))
+        let mut client = exchange(
+            n,
+            c,
+            server.address, "\(method) /shared HTTP/1.1\r\nHost: a\(fields)\r\n\r\n",
+        )
+        read_all(mut client)
+        let text = result.unwrap(string.from_utf8(std.http.copy_bytes(client.wire)))
+        if client.status != status {
+            fail("\(asked): \(client.status)")
+        }
+        for part in has {
+            if string.find(text, 0, part) == None {
+                fail("\(asked) lacks \(part)")
+            }
+        }
+        for part in lacks {
+            if string.find(text, 0, part) != None {
+                fail("\(asked) has \(part)")
+            }
+        }
+    }
+    close_host(take server, c)
+}
+
+/// bug: a refused origin still gets a permission, a cache mixes up two origins,
+/// or a credentialed answer misses a field that the browser demands.
+@test
+fn cors_answers_reach_the_wire(tasks: Tasks) waits {
+    simulated(tasks, shares)
+}

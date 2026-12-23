@@ -32,9 +32,13 @@ feed.close(events, Complete)?
 
 After `Complete`, a client that has every event is refused with `Done`: answer 204, which stops a browser's `EventSource` from reconnecting. When the source fails, call `close(events, Failed)`: open responses then end incomplete.
 
+### `graphql` (GraphQL October 2021, section 7.1)
+- `outcome` — says whether a decoded response is `Complete`, `Partial` or `Failed`, or why it is not a valid response. `Partial` has both `data` and `errors`: the fields that failed are null. Handle it on its own, because it is neither a failure nor a full success. The HTTP status does not tell you.
+
 ### `cors` (WHATWG Fetch CORS)
 - `CorsPolicy`, `OriginPolicy`, `Request`, `Decision`, `RejectReason`, `CorsError`
 - `permissive`, `strict`, `validate_policy`, `is_preflight`, `vary_header`, `evaluate` — pure Fetch CORS policy evaluator rejecting `*` wildcard origin or exposed headers when `allow_credentials` is enabled, handling `OPTIONS` preflight and simple/actual CORS requests, echoing requested headers when credentialed `allow_any_header` is set, and emitting proper `Vary` headers.
+- `request_of`, `add_headers` — read the request of a `std.http` handler for `evaluate`, and add the decision's fields to its response. A repeated `Origin` is refused.
 
 ### `etag` (RFC 9110 §8.8.3 & §13.1)
 - `ETag`, `TagList`, `PreconditionOutcome`, `Error`
@@ -46,6 +50,14 @@ After `Complete`, a client that has every event is refused with `Done`: answer 2
 - `CacheControl`, `Directive`, `Error`
 - `parse`, `parse_directives`, `empty`, `write`, `format` — full directive parser and canonical builder with quoted-string escaping, field-name lists (`private="..."`, `no-cache="..."`), delta-seconds validation/saturation, and extension preservation.
 - `no_store_policy`, `immutable_public`, `private_revalidate` — common response cache presets.
+
+## `hirsel.ai/web_socket`
+
+A package of its own in [`socket`](socket), because it needs `[Net, Clock, Tasks]`. Module `websocket`:
+
+- `push` — inside a `std.upgrade` session, runs your `next` function in its own task and sends each message it returns as text. `next` runs at most two messages ahead of the client, so a slow client holds the source back instead of filling memory.
+- The source is cancelled where it waits, and joined, before `push` returns. `End` says why it ended: `Finished`, `Failed`, `Left`, `Slow` (one message took longer than `write_ms`) or `Stopped`.
+- A client that disappears without a Close is noticed at the next heartbeat or the one after. Messages from the client are read and dropped.
 
 ## Verification
 

@@ -1,0 +1,228 @@
+//! Sends one source of messages to a WebSocket client and ends the work behind
+//! it when the client leaves or stops reading.
+
+pub type Limits: send {
+    /// The largest message, a power of two.
+    message_max: u64,
+    /// How often an idle connection gets a Ping and its input is read.
+    heartbeat_ms: u64,
+    /// How long one message may take to send.
+    write_ms: u64,
+}
+
+/// Why `push` ended. The source has been joined in every case.
+pub type End: key = Finished | Failed | Left | Slow | Stopped
+
+type Source[S: send]: send {
+    state: S,
+    next: fn(mut S) -> Result[Option[Bytes], ()] waits,
+    out: Sender[Result[Option[Bytes], ()]],
+}
+
+fn produce[S: send](take job: Source[S]) waits {
+    let Source(state: take held, next, out: take out) = take job
+    let mut state = take held
+    loop {
+        let item = next(mut state)
+        let more = match item {
+            Ok(Some(_)) => true,
+            _ => false,
+        }
+        if let Error(_) = channel.send(out, take item) {
+            return
+        }
+        if !more {
+            return
+        }
+    }
+}
+
+fn after(c: Clock, ms: u64) -> u64 {
+    std.clock.deadline_after_ms(host.mono_ns(c), ms)
+}
+
+fn send_all(mut socket: std.upgrade.Socket, c: Clock, data: Bytes, ms: u64) -> Option[End] waits {
+    let until = At(c, after(c, ms))
+    let mut at = 0u64
+    while at < list.len(data) {
+        match std.upgrade.write(mut socket, list.slice(data, at, list.len(data)), until) {
+            Ok(0) => return Some(Left),
+            Ok(n) => {
+                at += n
+            },
+            Error(TimedOut) => return Some(Slow),
+            Error(_) => return Some(Left),
+        }
+    }
+    None
+}
+
+type Line {
+    encoder: std.websocket.ServerEncoder,
+    frame: Bytes,
+    clock: Clock,
+    write_ms: u64,
+}
+
+// Sends one whole frame. None means that it was sent.
+fn send_frame(
+    mut socket: std.upgrade.Socket,
+    mut line: Line,
+    opcode: u8,
+    payload: Bytes,
+) -> Option[End] waits {
+    list.clear(mut line.frame)
+    if let Error(
+        _,
+    ) = std.websocket.encode_server(mut line.encoder, mut line.frame, true, opcode, payload) {
+        return Some(Failed)
+    }
+    send_all(mut socket, line.clock, line.frame, line.write_ms)
+}
+
+fn send_close(mut socket: std.upgrade.Socket, mut line: Line, code: u16) waits {
+    let _ = send_frame(mut socket, mut line, 8, [int.narrow(code >> 8), int.narrow(code & 255)])
+}
+
+const INPUT: u64 = 1024
+
+fn answer(
+    mut socket: std.upgrade.Socket,
+    mut line: Line,
+    mut decoder: std.websocket.Decoder,
+    input: Bytes,
+) -> Option[End] waits {
+    let mut at = 0u64
+    loop {
+        match std.websocket.next(mut decoder, input, mut at) {
+            Need => return None,
+            Text(_) | Message(_) | Pong(_) => {},
+            Ping(control) => {
+                let mut echo: Bytes = list.new()
+                std.websocket.control(control, mut echo)
+                if let Some(end) = send_frame(mut socket, mut line, 10, echo) {
+                    return Some(end)
+                }
+            },
+            Closed(_) => {
+                send_close(mut socket, mut line, 1000)
+                return Some(Left)
+            },
+            Reject(code) => {
+                send_close(mut socket, mut line, code)
+                return Some(Left)
+            },
+            Ended => return Some(Left),
+        }
+    }
+}
+
+// Reads what has arrived, in however many pieces, and stops after about INPUT
+// bytes so that a client that never stops sending cannot hold up the messages.
+fn listen(
+    mut socket: std.upgrade.Socket,
+    mut line: Line,
+    mut decoder: std.websocket.Decoder,
+    mut input: Bytes,
+) -> Option[End] waits {
+    let until = At(line.clock, after(line.clock, 1))
+    let mut taken = 0u64
+    while taken < INPUT {
+        list.clear(mut input)
+        match std.upgrade.read(mut socket, mut input, until) {
+            Ok(0) => return Some(Left),
+            Ok(n) => {
+                taken += n
+            },
+            Error(TimedOut) => return None,
+            Error(_) => return Some(Left),
+        }
+        if let Some(end) = answer(mut socket, mut line, mut decoder, input) {
+            return Some(end)
+        }
+    }
+    None
+}
+
+fn relay(
+    c: Clock,
+    mut socket: std.upgrade.Socket,
+    items: Receiver[Result[Option[Bytes], ()]],
+    limits: Limits,
+) -> End waits {
+    let mut line = Line(
+        encoder: std.websocket.server_encoder(limits.message_max),
+        frame: list.new(),
+        clock: c,
+        write_ms: limits.write_ms,
+    )
+    let mut decoder = std.websocket.decoder(Server, INPUT)
+    let mut input: Bytes = list.with_capacity(INPUT)
+    let mut beat = after(c, limits.heartbeat_ms)
+    loop {
+        if let Some(_) = std.upgrade.stop_deadline(socket) {
+            send_close(mut socket, mut line, 1001)
+            return Stopped
+        }
+        match channel.receive_until(items, At(c, beat)) {
+            Ok(Ok(Some(take text))) => {
+                if let Some(end) = send_frame(mut socket, mut line, 1, text) {
+                    if end == Failed {
+                        send_close(mut socket, mut line, 1011)
+                    }
+                    return end
+                }
+            },
+            Ok(Ok(None)) => {
+                send_close(mut socket, mut line, 1000)
+                return Finished
+            },
+            Ok(Error(())) | Error(Closed) => {
+                send_close(mut socket, mut line, 1011)
+                return Failed
+            },
+            Error(Empty) => {
+                if let Some(end) = send_frame(mut socket, mut line, 9, b"") {
+                    return end
+                }
+            },
+        }
+        if host.mono_ns(c) >= beat {
+            if let Some(end) = listen(mut socket, mut line, mut decoder, mut input) {
+                return end
+            }
+            beat = after(c, limits.heartbeat_ms)
+        }
+    }
+}
+
+/// Runs `next` in a task of `source_bytes` and sends each message it returns as
+/// text. `next` runs at most two messages ahead of the client. When the client
+/// leaves, takes longer than `write_ms` over a message, or the server stops,
+/// `next` is cancelled where it waits and joined before `push` returns. A
+/// client that leaves in silence is noticed at the next heartbeat or the one
+/// after. Messages from the client are read and dropped.
+pub fn push[S: send](
+    tasks: Tasks,
+    c: Clock,
+    mut socket: std.upgrade.Socket,
+    limits: Limits,
+    source_bytes: u64,
+    take state: S,
+    next: fn(mut S) -> Result[Option[Bytes], ()] waits,
+) -> End waits {
+    let (
+        out,
+        items,
+    ): (Sender[Result[Option[Bytes], ()]], Receiver[Result[Option[Bytes], ()]]) = channel.new(1)
+    let source = task.spawn(
+        tasks,
+        bytes source_bytes,
+        Source(state: take state, next, out: take out),
+        produce,
+    )
+    let end = relay(c, mut socket, items, limits)
+    drop(take items)
+    let _ = std.task.cancel_join(take source)
+    end
+}

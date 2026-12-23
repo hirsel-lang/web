@@ -1,0 +1,50 @@
+//! Classifies a GraphQL response (GraphQL specification, October 2021, section 7.1).
+
+/// `Partial` has data and errors: each field that failed is null in `data` and
+/// has an entry in `errors`. It is neither a failure nor a full success.
+/// `Failed` has errors and no data.
+pub type Outcome: key = Complete | Partial | Failed
+
+/// Why the document is not a response that section 7.1 allows.
+pub type Malformed: key = NotAnObject | NoResult | BadData | BadErrors
+
+/// Read `data` and `errors` with `std.json.field` after this has classified the
+/// document. The HTTP status says nothing about either.
+pub fn outcome(response: std.json.Json) -> Result[Outcome, Malformed] noalloc {
+    let Obj(_) = response else {
+        return Error(NotAnObject)
+    }
+    let failed = match std.json.field(response, "errors") {
+        Some(errors) => {
+            let Some(count) = std.json.array_len(errors) else {
+                return Error(BadErrors)
+            }
+            if count == 0 {
+                return Error(BadErrors)
+            }
+            for i in 0u64 .. count {
+                let Some(entry) = std.json.array_get(errors, i) else {
+                    return Error(BadErrors)
+                }
+                let Some(Str(_)) = std.json.field(entry, "message") else {
+                    return Error(BadErrors)
+                }
+            }
+            true
+        },
+        None => false,
+    }
+    match std.json.field(response, "data") {
+        Some(Obj(_)) => Ok(
+            if failed {
+                Partial
+            } else {
+                Complete
+            },
+        ),
+        Some(Null) if failed => Ok(Failed),
+        Some(_) => Error(BadData),
+        None if failed => Ok(Failed),
+        None => Error(NoResult),
+    }
+}

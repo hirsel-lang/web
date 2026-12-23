@@ -8,6 +8,20 @@ pkg_v1.Lock(
             ),
             edges: ["std@1"],
         )),
+        ("hirsel.ai/web_socket@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "socket",
+            ),
+            edges: ["std@1"],
+        )),
+        ("local/web_feed@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "tests/feed",
+            ),
+            edges: ["hirsel.ai/web@1", "std@1"],
+        )),
         ("std@1", LockRow(
             kind: Toolchain,
             edges: [],

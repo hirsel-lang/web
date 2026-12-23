@@ -1,0 +1,35 @@
+fn verdict(text: String) -> Result[graphql.Outcome, graphql.Malformed] {
+    region r {
+        graphql.outcome(result.unwrap(std.json.parse(r, text)))
+    }
+}
+
+/// bug: a response with data and errors is taken for a failure, which drops the
+/// data, or for a success, which hides the errors.
+/// Documents: GraphQL specification, October 2021, section 7.1 and its examples.
+@test
+fn data_with_errors_is_neither_a_failure_nor_a_success() {
+    let rows: List[
+        (String, Result[graphql.Outcome, graphql.Malformed]),
+    ] = [
+        ("{\"data\":{\"hero\":{\"name\":\"R2-D2\"}}}", Ok(Complete)),
+        (
+            "{\"errors\":[{\"message\":\"Name for character with ID 1002 could not be fetched.\",\"locations\":[{\"line\":6,\"column\":7}],\"path\":[\"hero\",\"heroFriends\",1,\"name\"]}],\"data\":{\"hero\":{\"name\":\"R2-D2\",\"heroFriends\":[{\"id\":\"1000\",\"name\":\"Luke Skywalker\"},{\"id\":\"1002\",\"name\":null}]}}}",
+            Ok(Partial),
+        ),
+        ("{\"data\":{\"hero\":null},\"errors\":[{\"message\":\"m\"}]}", Ok(Partial)),
+        ("{\"data\":null,\"errors\":[{\"message\":\"m\"}]}", Ok(Failed)),
+        ("{\"errors\":[{\"message\":\"m\"}],\"extensions\":{}}", Ok(Failed)),
+        ("{\"data\":null}", Error(BadData)),
+        ("{\"data\":[]}", Error(BadData)),
+        ("{\"data\":{},\"errors\":[]}", Error(BadErrors)),
+        ("{\"data\":{},\"errors\":[{\"message\":\"m\"},{}]}", Error(BadErrors)),
+        ("{\"extensions\":{}}", Error(NoResult)),
+        ("[]", Error(NotAnObject)),
+    ]
+    for (text, want) in rows {
+        if verdict(text) != want {
+            fail("misread: \(text)")
+        }
+    }
+}

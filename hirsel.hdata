@@ -1,4 +1,4 @@
-pkg_v1.Package(
+pkg_v1.Workspace(members: ["socket", "tests/feed"], root_package: Some(Package(
     name: "hirsel.ai/web",
     version: "1.1.0",
     min_hirsel: "0.5.0",
@@ -12,6 +12,7 @@ pkg_v1.Package(
         ("sse.hirsel", "sse"),
         ("feed.hirsel", "feed"),
         ("cors.hirsel", "cors"),
+        ("graphql.hirsel", "graphql"),
         ("etag.hirsel", "etag"),
         ("cache_control.hirsel", "cache_control"),
     ],
@@ -23,12 +24,17 @@ pkg_v1.Package(
             ("laws/go_jar_rows.hirsel", "cookie_laws"),
             ("laws/sse_laws.hirsel", "sse_laws"),
             ("laws/feed_laws.hirsel", "feed_laws"),
+            ("laws/exchange_laws.hirsel", "feed_laws"),
+            ("laws/graphql_laws.hirsel", "graphql_laws"),
             ("laws/cors_laws.hirsel", "cors_laws"),
             ("laws/etag_laws.hirsel", "etag_laws"),
             ("laws/cache_control_laws.hirsel", "cache_control_laws"),
         ],
         root_limit: Some(268435456),
+        dependencies: Some([
+            ("web_socket", Path(package: "hirsel.ai/web_socket", major: 1, path: "socket", authority: [Net, Clock, Tasks])),
+        ]),
         grants: [Tasks],
         runs: [],
     )),
-)
+)))

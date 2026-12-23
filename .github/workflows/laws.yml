@@ -48,15 +48,19 @@ jobs:
         hirsel.ai/web@1/feed_laws/a_failure_after_the_first_bytes_is_never_a_normal_end
         hirsel.ai/web@1/feed_laws/a_restarted_feed_continues_its_history_or_says_it_is_lost
         hirsel.ai/web@1/feed_laws/a_slow_client_is_cut_and_told_instead_of_buffered
+        hirsel.ai/web@1/feed_laws/a_slow_websocket_client_holds_back_the_source_and_is_then_cut
         hirsel.ai/web@1/feed_laws/a_source_waits_for_its_slow_client
         hirsel.ai/web@1/feed_laws/a_stop_ends_open_streams_and_the_next_server_continues_them
+        hirsel.ai/web@1/feed_laws/a_websocket_that_closes_ends_the_work_behind_it
         hirsel.ai/web@1/feed_laws/an_event_over_the_limit_is_refused_and_takes_no_number
         hirsel.ai/web@1/feed_laws/an_id_the_feed_cannot_continue_is_refused_before_the_head
+        hirsel.ai/web@1/feed_laws/cors_answers_reach_the_wire
         hirsel.ai/web@1/feed_laws/nobody_waits_for_a_hub_that_is_gone
+        hirsel.ai/web@1/graphql_laws/data_with_errors_is_neither_a_failure_nor_a_success
         hirsel.ai/web@1/sse_laws/sse_encoder_injection_and_round_trip
         hirsel.ai/web@1/sse_laws/sse_retry_overflow_and_feed_control
         hirsel.ai/web@1/sse_laws/whatwg_examples_all_chunk_splits
         hirsel.ai/web@1/sse_laws/wpt_bom_handling
         hirsel.ai/web@1/sse_laws/wpt_eventsource_encode_vectors
         hirsel.ai/web@1/sse_laws/wpt_field_parsing_comments_and_nulls
-      floors: '{". --grant Tasks": 34}'
+      floors: '{". --grant Tasks": 38}'
