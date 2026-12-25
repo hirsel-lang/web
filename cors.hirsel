@@ -123,12 +123,6 @@ fn join_comma(items: List[String]) -> String {
     take out
 }
 
-fn format_u64(n: u64) -> String {
-    let mut out: String = string.new()
-    string.push_uint(mut out, n, 10, 0, '0')
-    take out
-}
-
 /// Builds a permissive non-credentialed CORS policy (`Access-Control-Allow-Origin: *`).
 pub fn permissive() -> CorsPolicy {
     let mut methods: List[String] = list.with_capacity(6)
@@ -425,7 +419,7 @@ pub fn evaluate(policy: CorsPolicy, req: Request) -> Result[Decision, CorsError]
         )
     }
     if let Some(secs) = policy.max_age_secs {
-        list.push(mut headers, (string.from("Access-Control-Max-Age"), format_u64(secs)))
+        list.push(mut headers, (string.from("Access-Control-Max-Age"), "\(secs)"))
     }
     list.push(mut headers, (string.from("Vary"), string.from(VARY_PREFLIGHT)))
     Ok(PreflightAllowed(headers: take headers))

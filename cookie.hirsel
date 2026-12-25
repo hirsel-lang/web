@@ -763,70 +763,14 @@ pub fn write_cookie_pair(
     Ok(())
 }
 
-fn push_two(mut out: Bytes, n: u8) {
-    let value: u16 = int.widen(n)
-    let hi: u8 = int.narrow(value / 10)
-    let lo: u8 = int.narrow(value % 10)
-    let _ = list.push(mut out, b'0' + hi)
-    let _ = list.push(mut out, b'0' + lo)
-}
-
-fn push_four(mut out: Bytes, n: u16) {
-    let d0: u8 = int.narrow(n / 1000)
-    let d1: u8 = int.narrow(n / 100 % 10)
-    let d2: u8 = int.narrow(n / 10 % 10)
-    let d3: u8 = int.narrow(n % 10)
-    let _ = list.push(mut out, b'0' + d0)
-    let _ = list.push(mut out, b'0' + d1)
-    let _ = list.push(mut out, b'0' + d2)
-    let _ = list.push(mut out, b'0' + d3)
-}
-
 fn push_imf_fixdate(mut out: Bytes, t: std.time.Timestamp) -> Result[(), Error] {
     let Some(c) = std.time.civil(t, 0) else {
         return Error(Invalid(0))
     }
-    let d = std.time.date_of(c)
-    if std.time.year(d) < 1601 {
+    if std.time.year(std.time.date_of(c)) < 1601 {
         return Error(Invalid(0))
     }
-    let day_name = match std.time.weekday(d) {
-        Monday => "Mon",
-        Tuesday => "Tue",
-        Wednesday => "Wed",
-        Thursday => "Thu",
-        Friday => "Fri",
-        Saturday => "Sat",
-        Sunday => "Sun",
-    }
-    let month_name = match std.time.month(d) {
-        1 => "Jan",
-        2 => "Feb",
-        3 => "Mar",
-        4 => "Apr",
-        5 => "May",
-        6 => "Jun",
-        7 => "Jul",
-        8 => "Aug",
-        9 => "Sep",
-        10 => "Oct",
-        11 => "Nov",
-        _ => "Dec",
-    }
-    list.append(mut out, string.as_bytes(day_name))
-    list.append(mut out, string.as_bytes(", "))
-    push_two(mut out, std.time.day(d))
-    let _ = list.push(mut out, b' ')
-    list.append(mut out, string.as_bytes(month_name))
-    let _ = list.push(mut out, b' ')
-    push_four(mut out, std.time.year(d))
-    let _ = list.push(mut out, b' ')
-    push_two(mut out, std.time.hour(c))
-    let _ = list.push(mut out, b':')
-    push_two(mut out, std.time.minute(c))
-    let _ = list.push(mut out, b':')
-    push_two(mut out, std.time.second(c))
-    list.append(mut out, string.as_bytes(" GMT"))
+    std.http_date.push(mut out, t)
     Ok(())
 }
 
