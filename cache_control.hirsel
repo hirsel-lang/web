@@ -90,40 +90,78 @@ fn skip_ows(data: Bytes, start: u64, end: u64) -> u64 noalloc {
 }
 
 fn lowercase_bytes(raw: Bytes) -> String {
-    let mut out: Bytes = list.with_capacity(list.len(raw))
-    for i in 0u64 .. list.len(raw) {
-        let _ = list.push(mut out, int.to_ascii_lower(raw[i]))
+    let mut out = string.from(option.unwrap(string.view_utf8(raw)))
+    string.make_ascii_lower(mut out)
+    take out
+}
+
+fn push_utf8(mut out: String, raw: Bytes, start: u64) -> Result[(), Error] {
+    let Some(value) = string.view_utf8(raw) else {
+        return Error(Invalid(start))
     }
-    result.unwrap(string.from_utf8(take out))
+    string.push(mut out, value)
+    Ok(())
+}
+
+fn unquote(raw: Bytes, start: u64) -> Result[String, Error] {
+    let n = list.len(raw)
+    let mut out = string.with_capacity(n)
+    let mut i = 0u64
+    while i < n {
+        if raw[i] == b'\\' {
+            i += 1
+        }
+        let Some(head) = string.utf8_head(raw[i]) else {
+            return Error(Invalid(start))
+        }
+        if head.width == 1 {
+            string.push_char(mut out, option.unwrap(char.from_u32(int.widen(raw[i]))))
+            i += 1
+        } else {
+            let mut scalar: Inline[u8, 4] = [0; 4]
+            scalar[0] = raw[i]
+            i += 1
+            for j in 1 .. head.width {
+                if i < n && raw[i] == b'\\' {
+                    i += 1
+                }
+                if i >= n {
+                    return Error(Invalid(start))
+                }
+                scalar[j] = raw[i]
+                i += 1
+            }
+            push_utf8(mut out, bytebuf.view_inline(scalar, 0, head.width), start)?
+        }
+    }
+    Ok(take out)
 }
 
 fn parse_quoted_string(data: Bytes, start: u64, end: u64) -> Result[(String, u64), Error] {
-    if start >= end || data[start] != b'"' {
-        return Error(Invalid(start))
-    }
     let mut at = start + 1
-    let mut buf: Bytes = list.new()
+    let mut escaped = false
     while at < end {
         let c = data[at]
         if c == b'"' {
-            match string.from_utf8(take buf) {
-                Ok(take s) => return Ok((take s, at + 1)),
-                Error(_) => return Error(Invalid(start)),
+            let raw = list.slice(data, start + 1, at)
+            if escaped {
+                return Ok((unquote(raw, start)?, at + 1))
             }
+            let Some(value) = string.view_utf8(raw) else {
+                return Error(Invalid(start))
+            }
+            return Ok((string.from(value), at + 1))
         }
         if c == b'\\' {
+            escaped = true
             at += 1
             if at >= end || !is_quoted_pair_char(data[at]) {
                 return Error(Invalid(at))
             }
-            let _ = list.push(mut buf, data[at])
-            at += 1
-        } else if is_qdtext(c) {
-            let _ = list.push(mut buf, c)
-            at += 1
-        } else {
+        } else if !is_qdtext(c) {
             return Error(Invalid(at))
         }
+        at += 1
     }
     Error(Invalid(end))
 }
@@ -172,8 +210,8 @@ pub fn parse_directives(input: Bytes, max_directives: u64) -> Result[List[Direct
                 if at == val_start {
                     return Error(Invalid(val_start))
                 }
-                let copied = clone(list.slice(input, val_start, at))
-                value = Some(result.unwrap(string.from_utf8(take copied)))
+                let token = list.slice(input, val_start, at)
+                value = Some(string.from(option.unwrap(string.view_utf8(token))))
             }
         }
         list.push(mut out, Directive(name: take name, value: take value))
@@ -276,7 +314,7 @@ fn append_field_list(mut out: List[String], raw_list: String, pos: u64) -> Resul
             if !is_valid_token(slice) {
                 return Error(Invalid(pos))
             }
-            list.push(mut out, result.unwrap(string.from_utf8(clone(slice))))
+            list.push(mut out, string.from(string.slice(raw_list, lo, hi)))
         }
         at = if end == n {
             n
@@ -380,70 +418,62 @@ pub fn parse(input: Bytes, max_directives: u64) -> Result[CacheControl, Error] {
     Ok(take cc)
 }
 
-fn push_sep(mut out: Bytes, started: bool) -> bool {
+fn push_sep(mut out: String, started: bool) -> bool {
     if started {
-        list.append(mut out, string.as_bytes(", "))
+        string.push(mut out, ", ")
     }
     true
 }
 
-fn push_u64_directive(mut out: Bytes, started: bool, name: String, secs: u64) -> bool {
+fn push_u64_directive(mut out: String, started: bool, name: String, secs: u64) -> bool {
     let s = push_sep(mut out, started)
-    list.append(mut out, string.as_bytes(name))
-    let _ = list.push(mut out, b'=')
-    let mut digits: Inline[u8, 64] = [0; 64]
-    let start = int.radix_digits(secs, 10, mut digits)
-    for i in start .. 64 {
-        let _ = list.push(mut out, digits[i])
-    }
+    string.push(mut out, name)
+    string.push_char(mut out, '=')
+    string.push_radix(mut out, secs, 10, 0, '0')
     s
 }
 
-fn push_quoted_or_token(mut out: Bytes, value: Bytes) -> Result[(), Error] {
+fn push_quoted_or_token(mut out: String, text: String) -> Result[(), Error] {
+    let value = string.as_bytes(text)
     if is_valid_token(value) {
-        list.append(mut out, value)
+        string.push(mut out, text)
         return Ok(())
     }
+    string.push_char(mut out, '"')
+    let mut start = 0u64
     for i in 0u64 .. list.len(value) {
         let b = value[i]
         if !is_quoted_pair_char(b) {
             return Error(Invalid(i))
         }
-    }
-    let _ = list.push(mut out, b'"')
-    for i in 0u64 .. list.len(value) {
-        let b = value[i]
         if b == b'"' || b == b'\\' {
-            let _ = list.push(mut out, b'\\')
+            string.push(mut out, string.slice(text, start, i))
+            string.push_char(mut out, '\\')
+            start = i
         }
-        let _ = list.push(mut out, b)
     }
-    let _ = list.push(mut out, b'"')
+    string.push(mut out, string.slice(text, start, list.len(value)))
+    string.push_char(mut out, '"')
     Ok(())
 }
 
 fn push_field_directive(
-    mut out: Bytes,
+    mut out: String,
     started: bool,
     name: String,
     fields: List[String],
 ) -> Result[bool, Error] {
     let s = push_sep(mut out, started)
-    list.append(mut out, string.as_bytes(name))
+    string.push(mut out, name)
     if list.len(fields) > 0 {
         for i in 0u64 .. list.len(fields) {
             if !is_valid_token(string.as_bytes(fields[i])) {
                 return Error(Invalid(i))
             }
         }
-        list.append(mut out, string.as_bytes("=\""))
-        for i in 0u64 .. list.len(fields) {
-            if i > 0 {
-                list.append(mut out, string.as_bytes(", "))
-            }
-            list.append(mut out, string.as_bytes(fields[i]))
-        }
-        let _ = list.push(mut out, b'"')
+        string.push(mut out, "=\"")
+        string.join(mut out, fields, ", ")
+        string.push_char(mut out, '"')
     }
     Ok(s)
 }
@@ -452,11 +482,18 @@ fn push_field_directive(
 /// Validates field names, extension directive names, and rejects control chars
 /// in values (leaving `out` unchanged on error).
 pub fn write(mut out: Bytes, cc: CacheControl) -> Result[(), Error] {
-    let mut tmp: Bytes = list.new()
+    let formatted = format(cc)?
+    list.append(mut out, string.as_bytes(formatted))
+    Ok(())
+}
+
+/// Formats `cc` as a canonical `Cache-Control` header string.
+pub fn format(cc: CacheControl) -> Result[String, Error] {
+    let mut tmp = string.with_capacity(96)
     let mut started = false
     if cc.is_public {
         started = push_sep(mut tmp, started)
-        list.append(mut tmp, string.as_bytes("public"))
+        string.push(mut tmp, "public")
     }
     if cc.is_private {
         started = push_field_directive(mut tmp, started, "private", cc.private_fields)?
@@ -466,27 +503,27 @@ pub fn write(mut out: Bytes, cc: CacheControl) -> Result[(), Error] {
     }
     if cc.no_store {
         started = push_sep(mut tmp, started)
-        list.append(mut tmp, string.as_bytes("no-store"))
+        string.push(mut tmp, "no-store")
     }
     if cc.no_transform {
         started = push_sep(mut tmp, started)
-        list.append(mut tmp, string.as_bytes("no-transform"))
+        string.push(mut tmp, "no-transform")
     }
     if cc.must_revalidate {
         started = push_sep(mut tmp, started)
-        list.append(mut tmp, string.as_bytes("must-revalidate"))
+        string.push(mut tmp, "must-revalidate")
     }
     if cc.proxy_revalidate {
         started = push_sep(mut tmp, started)
-        list.append(mut tmp, string.as_bytes("proxy-revalidate"))
+        string.push(mut tmp, "proxy-revalidate")
     }
     if cc.must_understand {
         started = push_sep(mut tmp, started)
-        list.append(mut tmp, string.as_bytes("must-understand"))
+        string.push(mut tmp, "must-understand")
     }
     if cc.only_if_cached {
         started = push_sep(mut tmp, started)
-        list.append(mut tmp, string.as_bytes("only-if-cached"))
+        string.push(mut tmp, "only-if-cached")
     }
     if let Some(secs) = cc.max_age {
         started = push_u64_directive(mut tmp, started, "max-age", secs)
@@ -501,7 +538,7 @@ pub fn write(mut out: Bytes, cc: CacheControl) -> Result[(), Error] {
             },
             None => {
                 started = push_sep(mut tmp, started)
-                list.append(mut tmp, string.as_bytes("max-stale"))
+                string.push(mut tmp, "max-stale")
             },
         }
     }
@@ -516,7 +553,7 @@ pub fn write(mut out: Bytes, cc: CacheControl) -> Result[(), Error] {
     }
     if cc.immutable {
         started = push_sep(mut tmp, started)
-        list.append(mut tmp, string.as_bytes("immutable"))
+        string.push(mut tmp, "immutable")
     }
     for i in 0u64 .. list.len(cc.extensions) {
         let ext_name = string.as_bytes(cc.extensions[i].name)
@@ -524,19 +561,11 @@ pub fn write(mut out: Bytes, cc: CacheControl) -> Result[(), Error] {
             return Error(Invalid(i))
         }
         started = push_sep(mut tmp, started)
-        list.append(mut tmp, ext_name)
+        string.push(mut tmp, cc.extensions[i].name)
         if let Some(v) = cc.extensions[i].value {
-            let _ = list.push(mut tmp, b'=')
-            push_quoted_or_token(mut tmp, string.as_bytes(v))?
+            string.push_char(mut tmp, '=')
+            push_quoted_or_token(mut tmp, v)?
         }
     }
-    list.append(mut out, tmp)
-    Ok(())
-}
-
-/// Formats `cc` as a canonical `Cache-Control` header string.
-pub fn format(cc: CacheControl) -> Result[String, Error] {
-    let mut out: Bytes = list.new()
-    write(mut out, cc)?
-    Ok(result.unwrap(string.from_utf8(take out)))
+    Ok(take tmp)
 }

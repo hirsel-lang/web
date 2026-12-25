@@ -102,6 +102,18 @@ fn spare(out: EventBuf) -> u64 noalloc {
 
 /// The encoded size of one event, after the checks that `event` makes.
 pub fn event_size(name: Option[String], id: Option[String], data: Bytes) -> Result[u64, SseError] {
+    let size = checked_size(name, id, data)?
+    if !string.is_utf8(data) {
+        return Error(Utf8)
+    }
+    Ok(size)
+}
+
+fn checked_size(
+    name: Option[String],
+    id: Option[String],
+    data: Bytes,
+) -> Result[u64, SseError] noalloc {
     let mut size = int.saturating_add(size_for_lines(data, 6), 1)
     if let Some(value) = name {
         if !valid_field(value, false) {
@@ -114,9 +126,6 @@ pub fn event_size(name: Option[String], id: Option[String], data: Bytes) -> Resu
             return Error(Field)
         }
         size = int.saturating_add(size, int.saturating_add(string.byte_len(value), 5))
-    }
-    if !string.is_utf8(data) {
-        return Error(Utf8)
     }
     Ok(size)
 }
@@ -185,17 +194,30 @@ pub fn encode_event(
     data: String,
 ) -> Result[String, SseError] {
     let raw = string.as_bytes(data)
-    let mut needed = int.saturating_add(size_for_lines(raw, 6), 1)
+    let mut out = string.with_capacity(checked_size(name, id, raw)?)
     if let Some(value) = name {
-        needed = int.saturating_add(needed, int.saturating_add(string.byte_len(value), 8))
+        string.push(mut out, "event: ")
+        string.push(mut out, value)
+        string.push_char(mut out, '\n')
     }
     if let Some(value) = id {
-        needed = int.saturating_add(needed, int.saturating_add(string.byte_len(value), 5))
+        string.push(mut out, "id: ")
+        string.push(mut out, value)
+        string.push_char(mut out, '\n')
     }
-    let mut buf = buffer(needed)
-    event(mut buf, name, id, raw)?
-    let out = into_bytes(take buf)
-    Ok(result.unwrap(string.from_utf8(take out)))
+    let mut start = 0u64
+    loop {
+        let (end, next) = next_line_bounds(raw, start)
+        string.push(mut out, "data: ")
+        string.push(mut out, string.slice(data, start, end))
+        string.push_char(mut out, '\n')
+        if end == list.len(raw) {
+            break
+        }
+        start = next
+    }
+    string.push_char(mut out, '\n')
+    Ok(take out)
 }
 
 pub opaque type Decoder: send {
@@ -431,9 +453,9 @@ pub fn decode_all(input: Bytes, max_bytes: u64) -> Result[List[Event], SseError]
         mut d,
         input,
         fn(name: Bytes, data: Bytes, id: Bytes) -> FeedControl[()] {
-            let et = result.unwrap(string.from_utf8(clone(name)))
-            let da = result.unwrap(string.from_utf8(clone(data)))
-            let lid = result.unwrap(string.from_utf8(clone(id)))
+            let et = string.from(option.unwrap(string.view_utf8(name)))
+            let da = string.from(option.unwrap(string.view_utf8(data)))
+            let lid = string.from(option.unwrap(string.view_utf8(id)))
             list.push(
                 mut events,
                 Event(event_type: take et, data: take da, last_event_id: take lid),

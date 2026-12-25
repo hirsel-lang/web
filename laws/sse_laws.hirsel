@@ -359,3 +359,33 @@ pub fn sse_encoder_injection_and_round_trip() -> Result[(), String] {
     }
     Ok(())
 }
+
+@test
+pub fn sse_text_and_bounded_byte_encoders_agree() -> Result[(), String] {
+    for boundary in ["\r", "\n", "\r\n"] {
+        for n in 0u64 .. 66 {
+            let mut prefix = string.new()
+            string.push_fill(mut prefix, 'x', n)
+            let data = "\(prefix)é\(boundary)🦋\(boundary)"
+            let text = sse.encode_event(Some("更新"), Some("é"), data) ?=> |_| "text event"
+            let size = sse.event_size(Some("更新"), Some("é"), string.as_bytes(data))
+                ?=> |_| "event size"
+            let mut buf = sse.buffer(size)
+            sse.event(mut buf, Some("更新"), Some("é"), string.as_bytes(data)) ?=> |_| "byte event"
+            let decoded = sse.decode_all(sse.as_bytes(buf), 256) ?=> |_| "decode event"
+            if string.byte_len(text) != size
+                || string.as_bytes(text) != sse.as_bytes(buf)
+                || list.len(decoded) != 1
+                || decoded[0].data != "\(prefix)é\n🦋\n"
+                || decoded[0].event_type != "更新"
+                || decoded[0].last_event_id != "é" {
+                return Error("line ending or scalar changed")
+            }
+        }
+    }
+    if sse.encode_event(None, Some("a\0b"), "") != Error(Field)
+        || sse.encode_event(Some("a\nb"), None, "") != Error(Field) {
+        return Error("direct event accepted invalid fields")
+    }
+    Ok(())
+}

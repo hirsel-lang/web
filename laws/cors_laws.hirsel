@@ -263,3 +263,31 @@ pub fn cors_strict_allowlist_credentials_and_vary() -> Result[(), String] {
     }
     Ok(())
 }
+
+@test
+pub fn cors_preflight_echoes_trimmed_names_and_preserves_error_offsets() -> Result[(), String] {
+    let mut policy = cors.strict(["https://app.example"], ["PUT"], [])
+    policy.allow_credentials = true
+    policy.allow_any_header = true
+    let mut req = cors.Request(
+        method: "OPTIONS",
+        origin: Some("https://app.example"),
+        access_control_request_method: Some("\tPUT "),
+        access_control_request_headers: Some(" , X-First,,\tX-Second, X-First ,"),
+    )
+    let Ok(PreflightAllowed(headers: headers)) = cors.evaluate(policy, req) else {
+        return Error("valid trimmed preflight")
+    }
+    if find_header(headers, "Access-Control-Allow-Headers") != Some("X-First, X-Second, X-First") {
+        return Error("case, order or duplicates changed")
+    }
+    policy.allow_any_header = false
+    req.access_control_request_headers = Some("denied, \tbad name")
+    if let Error(InvalidHeaderName(9)) = cors.evaluate(policy, req) {
+        req.access_control_request_method = Some("  PÜT")
+        if let Error(InvalidMethod(2)) = cors.evaluate(policy, req) {
+            return Ok(())
+        }
+    }
+    Error("malformed fields must precede policy rejection")
+}

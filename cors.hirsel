@@ -269,10 +269,25 @@ fn header_allowed(policy: CorsPolicy, header: Bytes) -> bool noalloc {
     false
 }
 
-fn parse_request_headers(raw: String) -> Result[List[String], CorsError] {
+type RequestedHeaders {
+    allowed: bool,
+    authorization: bool,
+    names: String
+}
+
+fn parse_request_headers(policy: CorsPolicy, raw: String) -> Result[RequestedHeaders, CorsError] {
     let b = string.as_bytes(raw)
     let n = list.len(b)
-    let mut out: List[String] = list.new()
+    let echo = policy.allow_any_header && policy.allow_credentials
+    let mut names = string.with_capacity(
+        if echo {
+            n
+        } else {
+            0
+        },
+    )
+    let mut allowed = true
+    let mut authorization = false
     let mut at: u64 = 0
     while at < n {
         let end = match list.find_byte(b, at, n, b',') {
@@ -285,16 +300,19 @@ fn parse_request_headers(raw: String) -> Result[List[String], CorsError] {
             if !is_valid_token(slice) {
                 return Error(InvalidHeaderName(lo))
             }
-            let copied = clone(slice)
-            list.push(mut out, result.unwrap(string.from_utf8(take copied)))
+            allowed = allowed && header_allowed(policy, slice)
+            if echo {
+                if string.byte_len(names) != 0 {
+                    string.push(mut names, ", ")
+                }
+                string.push(mut names, string.slice(raw, lo, hi))
+            } else if policy.allow_any_header {
+                authorization = authorization || eq_ascii_ci(slice, b"authorization")
+            }
         }
-        at = if end == n {
-            n
-        } else {
-            end + 1
-        }
+        at = end + 1
     }
-    Ok(take out)
+    Ok(RequestedHeaders(allowed, authorization, names: take names))
 }
 
 /// Evaluates an incoming HTTP request against `policy` per the Fetch CORS
@@ -356,21 +374,16 @@ pub fn evaluate(policy: CorsPolicy, req: Request) -> Result[Decision, CorsError]
     if !is_valid_token(mslice) {
         return Error(InvalidMethod(mlo))
     }
-    let req_method = result.unwrap(string.from_utf8(clone(mslice)))
+    let req_method = string.slice(raw_req_method, mlo, mhi)
     if !method_allowed(policy, req_method) {
         return Ok(PreflightRejected(reason: MethodNotAllowed, vary: string.from(VARY_PREFLIGHT)))
     }
     let requested_headers = match req.access_control_request_headers {
-        Some(raw_hdrs) => parse_request_headers(raw_hdrs)?,
-        None => list.new(),
+        Some(raw_hdrs) => parse_request_headers(policy, raw_hdrs)?,
+        None => RequestedHeaders(allowed: true, authorization: false, names: string.new()),
     }
-    for h in requested_headers {
-        if !header_allowed(policy, string.as_bytes(h)) {
-            return Ok(PreflightRejected(
-                reason: HeaderNotAllowed,
-                vary: string.from(VARY_PREFLIGHT),
-            ))
-        }
+    if !requested_headers.allowed {
+        return Ok(PreflightRejected(reason: HeaderNotAllowed, vary: string.from(VARY_PREFLIGHT)))
     }
     let mut headers: List[(String, String)] = list.new()
     list.push(mut headers, (string.from("Access-Control-Allow-Origin"), take emit_origin))
@@ -389,10 +402,7 @@ pub fn evaluate(policy: CorsPolicy, req: Request) -> Result[Decision, CorsError]
     if policy.allow_any_header {
         if !policy.allow_credentials {
             // Fetch: `*` never covers Authorization, which must be listed by name.
-            let mut named = false
-            for h in requested_headers {
-                named = named || eq_ascii_ci(string.as_bytes(h), b"authorization")
-            }
+            let named = requested_headers.authorization
             list.push(
                 mut headers,
                 (
@@ -406,11 +416,13 @@ pub fn evaluate(policy: CorsPolicy, req: Request) -> Result[Decision, CorsError]
                     ),
                 ),
             )
-        } else if list.len(requested_headers) > 0 {
-            list.push(
-                mut headers,
-                (string.from("Access-Control-Allow-Headers"), join_comma(requested_headers)),
-            )
+        } else if string.byte_len(requested_headers.names) > 0 {
+            let RequestedHeaders(
+                allowed: _,
+                authorization: _,
+                names: take names,
+            ) = take requested_headers
+            list.push(mut headers, (string.from("Access-Control-Allow-Headers"), take names))
         }
     } else if list.len(policy.allowed_headers) > 0 {
         list.push(
@@ -434,16 +446,16 @@ fn single(req: std.http.Request, name: Bytes) -> Option[String] {
     if let Some(_) = std.http.field_at(req, name, 1) {
         return Some(string.new())
     }
-    match string.from_utf8(std.http.copy_bytes(value)) {
-        Ok(take text) => Some(take text),
-        Error(_) => Some(string.new()),
+    match string.view_utf8(value) {
+        Some(text) => Some(string.from(text)),
+        None => Some(string.new()),
     }
 }
 
 /// The parts of an HTTP request that `evaluate` needs.
 pub fn request_of(req: std.http.Request) -> Request {
     Request(
-        method: result.unwrap(string.from_utf8(std.http.copy_bytes(std.http.method(req)))),
+        method: string.from(option.unwrap(string.view_utf8(std.http.method(req)))),
         origin: single(req, b"origin"),
         access_control_request_method: single(req, b"access-control-request-method"),
         access_control_request_headers: single(req, b"access-control-request-headers"),

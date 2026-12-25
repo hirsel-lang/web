@@ -163,3 +163,32 @@ pub fn cache_control_rejects_malformed_inputs() -> Result[(), String] {
     }
     Ok(())
 }
+
+@test
+pub fn cache_control_utf8_quoting_and_boundaries() -> Result[(), String] {
+    for s in ["", "a", "has space", "é\\\"🦋", "\t", "a, b", "\\\\"] {
+        let mut cc = cache_control.empty()
+        cc.max_age = Some(18446744073709551615)
+        list.push(mut cc.extensions, cache_control.Directive(name: "x", value: Some(clone(s))))
+        let text = cache_control.format(cc) ?=> |_| "format extension"
+        let parsed = cache_control.parse(string.as_bytes(text), 2) ?=> |_| "parse extension"
+        if parsed.max_age != cc.max_age
+            || list.len(parsed.extensions) != 1
+            || parsed.extensions[0].value != Some(clone(s))
+            || cache_control.format(parsed) != Ok(text) {
+            return Error("canonical extension or numeric boundary changed")
+        }
+    }
+    let split = cache_control.parse_directives(b"X=\"\xc3\\\xa9\\\xf0\\\x9f\\\xa6\\\x8b\"", 1)
+        ?=> |_| "split scalar"
+    if split[0].name != "x" || split[0].value != Some("é🦋") {
+        return Error("quoted pairs must be unescaped before UTF-8 validation")
+    }
+    for bad in [b"x=\"\xff\"", b"x=\"\\\xc3\"", b"x=\"\xc0\\\x80\""] {
+        if let Error(Invalid(2)) = cache_control.parse_directives(bad, 1) {
+            continue
+        }
+        return Error("invalid quoted UTF-8 offset")
+    }
+    Ok(())
+}

@@ -665,3 +665,86 @@ pub fn insecure_origins_cannot_cover_secure_cookies() -> Result[(), String] {
     }
     Ok(())
 }
+
+@test
+pub fn owned_cookie_matches_byte_writer_across_attributes() -> Result[(), String] {
+    for mask in 0u64 .. 128 {
+        let mut c = cookie.new_cookie("id", "token")
+        c.secure = true
+        c.http_only = mask & 1 != 0
+        c.partitioned = mask & 2 != 0
+        if mask & 4 != 0 {
+            c.max_age = Some(9223372036854775807)
+        }
+        if mask & 8 != 0 {
+            c.expires = std.time.from_unix(784111777, 0)
+        }
+        let mut domain: Option[Bytes] = None
+        let mut path: Option[Bytes] = None
+        if mask & 16 != 0 {
+            c.domain = Some("example.org")
+            domain = Some(b"example.org")
+        }
+        if mask & 32 != 0 {
+            c.path = Some("/a/b")
+            path = Some(b"/a/b")
+        }
+        if mask & 64 != 0 {
+            c.same_site = Some(Strict)
+        }
+        let mut expected: Bytes = list.new()
+        cookie.write_set_cookie(
+            mut expected,
+            b"id",
+            b"token",
+            domain,
+            path,
+            c.expires,
+            c.max_age,
+            c.secure,
+            c.http_only,
+            c.same_site,
+            c.partitioned,
+        )
+            ?=> |_| "write cookie"
+        let formatted = cookie.format_cookie(c) ?=> |_| "format cookie"
+        let parsed = cookie.parse_set_cookie_owned(expected) ?=> |_| "parse cookie"
+        if string.as_bytes(formatted) != expected || cookie.format_cookie(parsed) != Ok(formatted) {
+            return Error("attribute order or spelling changed")
+        }
+    }
+    if cookie.default_path("/é/🦋") != "/é" {
+        return Error("default path must split on slash boundaries")
+    }
+    Ok(())
+}
+
+@test
+pub fn cookie_expiry_matches_http_date_across_calendar_boundaries() -> Result[(), String] {
+    for year in [1600u16, 1601u16, 1900u16, 2000u16, 2024u16, 9999u16] {
+        for month in 1u8 .. 13 {
+            for day in [1u8, 9u8, 28u8, 29u8, 30u8, 31u8] {
+                let Some(date) = std.time.date(year, month, day) else {
+                    continue
+                }
+                let civil = option.unwrap(std.time.at(date, month, day, 7, 0))
+                let stamp = option.unwrap(std.time.timestamp(civil, 0))
+                let mut c = cookie.new_cookie("id", "v")
+                c.expires = Some(stamp)
+                if year < 1601 {
+                    if cookie.format_cookie(c) != Error(Invalid(0)) {
+                        return Error("pre-1601 expiry")
+                    }
+                } else {
+                    let mut expected = clone(b"id=v; Expires=")
+                    std.http_date.push(mut expected, stamp)
+                    let text = cookie.format_cookie(c) ?=> |_| "expiry format"
+                    if string.as_bytes(text) != expected {
+                        return Error("expiry differs from IMF-fixdate")
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
