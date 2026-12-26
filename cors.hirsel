@@ -45,24 +45,56 @@ pub type Decision: send =
 const VARY_PREFLIGHT: String =
     "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
 
-fn is_tchar(b: u8) -> bool noalloc {
-    int.is_ascii_alpha(b)
-        || int.is_ascii_digit(b)
-        || b == b'!'
-        || b == b'#'
-        || b == b'$'
-        || b == b'%'
-        || b == b'&'
-        || b == b'\''
-        || b == b'*'
-        || b == b'+'
-        || b == b'-'
-        || b == b'.'
-        || b == b'^'
-        || b == b'_'
-        || b == b'`'
-        || b == b'|'
-        || b == b'~'
+const TCHAR_BAD_LUT: FrozenBytes =
+    b"\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x00\x01\x00\x00\x00\x00\x00\x01\x01\x00\x00\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x01\x01\x01\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x01\x00\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01"
+
+const ASCII_LOWER_LUT: FrozenBytes =
+    b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x20\x21\x22\x23\x24\x25\x26\x27\x28\x29\x2a\x2b\x2c\x2d\x2e\x2f\x30\x31\x32\x33\x34\x35\x36\x37\x38\x39\x3a\x3b\x3c\x3d\x3e\x3f\x40\x61\x62\x63\x64\x65\x66\x67\x68\x69\x6a\x6b\x6c\x6d\x6e\x6f\x70\x71\x72\x73\x74\x75\x76\x77\x78\x79\x7a\x5b\x5c\x5d\x5e\x5f\x60\x61\x62\x63\x64\x65\x66\x67\x68\x69\x6a\x6b\x6c\x6d\x6e\x6f\x70\x71\x72\x73\x74\x75\x76\x77\x78\x79\x7a\x7b\x7c\x7d\x7e\x7f\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff"
+
+const TCHAR_LO_NIB: Inline[
+    u8,
+    16,
+] = [58, 63, 62, 63, 63, 63, 63, 63, 62, 62, 61, 21, 52, 21, 61, 28]
+
+const TCHAR_HI_NIB: Inline[u8, 16] = [0, 0, 1, 2, 4, 8, 16, 32, 0, 0, 0, 0, 0, 0, 0, 0]
+
+const AUTHORIZATION: Inline[
+    u8,
+    13,
+] = [b'a', b'u', b't', b'h', b'o', b'r', b'i', b'z', b'a', b't', b'i', b'o', b'n']
+
+fn is_valid_token_long(b: Bytes, n: u64) -> bool noalloc {
+    let lo_tbl: Simd[u8, 16] = simd.from(TCHAR_LO_NIB)
+    let hi_tbl: Simd[u8, 16] = simd.from(TCHAR_HI_NIB)
+    let mask_lo: Simd[u8, 16] = simd.splat(15u8)
+    let zero: Simd[u8, 16] = simd.splat(0u8)
+    if n <= 32 {
+        let head: Simd[u8, 16] = list.lanes(b, 0)
+        let tail: Simd[u8, 16] = list.lanes(b, n - 16)
+        let b0 = simd.eq(
+            simd.swizzle(lo_tbl, head & mask_lo) & simd.swizzle(hi_tbl, head >> 4),
+            zero,
+        )
+        let b1 = simd.eq(
+            simd.swizzle(lo_tbl, tail & mask_lo) & simd.swizzle(hi_tbl, tail >> 4),
+            zero,
+        )
+        return !simd.any(b0 | b1)
+    }
+    let mut at: u64 = 0
+    while at + 16 < n {
+        let v: Simd[u8, 16] = list.lanes(b, at)
+        let lo = simd.swizzle(lo_tbl, v & mask_lo)
+        let hi = simd.swizzle(hi_tbl, v >> 4)
+        if simd.any(simd.eq(lo & hi, zero)) {
+            return false
+        }
+        at += 16
+    }
+    let tail: Simd[u8, 16] = list.lanes(b, n - 16)
+    let lo = simd.swizzle(lo_tbl, tail & mask_lo)
+    let hi = simd.swizzle(hi_tbl, tail >> 4)
+    !simd.any(simd.eq(lo & hi, zero))
 }
 
 fn is_valid_token(b: Bytes) -> bool noalloc {
@@ -70,12 +102,37 @@ fn is_valid_token(b: Bytes) -> bool noalloc {
     if n == 0 {
         return false
     }
+    if n >= 16 {
+        return is_valid_token_long(b, n)
+    }
+    let bad_lut = bytebuf.as_bytes(TCHAR_BAD_LUT)
+    let mut bad: u8 = 0
     for i in 0u64 .. n {
-        if !is_tchar(b[i]) {
+        bad = bad | bad_lut[int.widen(b[i])]
+    }
+    bad == 0
+}
+
+fn is_valid_origin_long(b: Bytes, n: u64) -> bool noalloc {
+    let off: Simd[u8, 16] = simd.splat(33u8)
+    let lim: Simd[u8, 16] = simd.splat(93u8)
+    if n <= 32 {
+        let head: Simd[u8, 16] = list.lanes(b, 0)
+        let tail: Simd[u8, 16] = list.lanes(b, n - 16)
+        return !simd.any(
+            simd.lt(lim, simd.wrapping_sub(head, off)) | simd.lt(lim, simd.wrapping_sub(tail, off)),
+        )
+    }
+    let mut at: u64 = 0
+    while at + 16 < n {
+        let v: Simd[u8, 16] = list.lanes(b, at)
+        if simd.any(simd.lt(lim, simd.wrapping_sub(v, off))) {
             return false
         }
+        at += 16
     }
-    true
+    let tail: Simd[u8, 16] = list.lanes(b, n - 16)
+    !simd.any(simd.lt(lim, simd.wrapping_sub(tail, off)))
 }
 
 fn is_valid_origin(b: Bytes) -> bool noalloc {
@@ -83,22 +140,70 @@ fn is_valid_origin(b: Bytes) -> bool noalloc {
     if n == 0 {
         return false
     }
+    if n >= 16 {
+        return is_valid_origin_long(b, n)
+    }
     for i in 0u64 .. n {
-        let c = b[i]
-        if c <= 32 || c >= 127 {
+        if int.wrapping_sub(b[i], 33u8) >= 94u8 {
             return false
         }
     }
     true
 }
 
-fn eq_ascii_ci(a: Bytes, b: Bytes) -> bool noalloc {
-    let n = list.len(a)
-    if n != list.len(b) {
+fn eq_ascii_ci_long(a: Bytes, b: Bytes, n: u64) -> bool noalloc {
+    let mask_not5: Simd[u8, 16] = simd.splat(0xdfu8)
+    let bit5: Simd[u8, 16] = simd.splat(32u8)
+    let lo_a: Simd[u8, 16] = simd.splat(b'a')
+    let lim: Simd[u8, 16] = simd.splat(25u8)
+    if n <= 32 {
+        let va0: Simd[u8, 16] = list.lanes(a, 0)
+        let vb0: Simd[u8, 16] = list.lanes(b, 0)
+        let d0 = va0 ^ vb0
+        let bad0 = (d0 & mask_not5) | (d0 & simd.lt(lim, simd.wrapping_sub(va0 | bit5, lo_a)))
+        let va1: Simd[u8, 16] = list.lanes(a, n - 16)
+        let vb1: Simd[u8, 16] = list.lanes(b, n - 16)
+        let d1 = va1 ^ vb1
+        let bad1 = (d1 & mask_not5) | (d1 & simd.lt(lim, simd.wrapping_sub(va1 | bit5, lo_a)))
+        return !simd.any(bad0 | bad1)
+    }
+    let mut at: u64 = 0
+    while at + 16 < n {
+        let va: Simd[u8, 16] = list.lanes(a, at)
+        let vb: Simd[u8, 16] = list.lanes(b, at)
+        let diff = va ^ vb
+        let bad = (diff & mask_not5) | (diff & simd.lt(lim, simd.wrapping_sub(va | bit5, lo_a)))
+        if simd.any(bad) {
+            return false
+        }
+        at += 16
+    }
+    let va: Simd[u8, 16] = list.lanes(a, n - 16)
+    let vb: Simd[u8, 16] = list.lanes(b, n - 16)
+    let diff = va ^ vb
+    let bad = (diff & mask_not5) | (diff & simd.lt(lim, simd.wrapping_sub(va | bit5, lo_a)))
+    !simd.any(bad)
+}
+
+fn eq_ascii_ci_same_len(a: Bytes, b: Bytes, n: u64) -> bool noalloc {
+    if n >= 16 {
+        return eq_ascii_ci_long(a, b, n)
+    }
+    let lower = bytebuf.as_bytes(ASCII_LOWER_LUT)
+    for i in 0u64 .. n {
+        if lower[int.widen(a[i])] != lower[int.widen(b[i])] {
+            return false
+        }
+    }
+    true
+}
+
+fn is_authorization(b: Bytes, lo: u64, hi: u64) -> bool noalloc {
+    if hi - lo != 13 {
         return false
     }
-    for i in 0u64 .. n {
-        if int.to_ascii_lower(a[i]) != int.to_ascii_lower(b[i]) {
+    for i in 0u64 .. 13u64 {
+        if (b[lo + i] | 32) != AUTHORIZATION[i] {
             return false
         }
     }
@@ -117,24 +222,28 @@ fn trim_ows(b: Bytes, start: u64, end: u64) -> (u64, u64) noalloc {
     (lo, hi)
 }
 
-fn join_comma(items: List[String]) -> String {
-    let mut out: String = string.new()
-    string.join(mut out, items, ", ")
+fn join_comma_sized(items: List[String], sum_bytes: u64) -> String {
+    let n = list.len(items)
+    if n == 0 {
+        return ""
+    }
+    if n == 1 {
+        return clone(items[0])
+    }
+    let mut out = string.with_capacity(sum_bytes + (n - 1) * 2)
+    string.push(mut out, items[0])
+    for i in 1u64 .. n {
+        string.push(mut out, ", ")
+        string.push(mut out, items[i])
+    }
     take out
 }
 
 /// Builds a permissive non-credentialed CORS policy (`Access-Control-Allow-Origin: *`).
 pub fn permissive() -> CorsPolicy {
-    let mut methods: List[String] = list.with_capacity(6)
-    list.push(mut methods, string.from("GET"))
-    list.push(mut methods, string.from("HEAD"))
-    list.push(mut methods, string.from("POST"))
-    list.push(mut methods, string.from("PUT"))
-    list.push(mut methods, string.from("PATCH"))
-    list.push(mut methods, string.from("DELETE"))
     CorsPolicy(
         origins: AnyOrigin,
-        methods: take methods,
+        methods: ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
         allowed_headers: list.new(),
         allow_any_header: true,
         exposed_headers: list.new(),
@@ -151,15 +260,15 @@ pub fn strict(
 ) -> CorsPolicy {
     let mut origs: List[String] = list.with_capacity(list.len(origins))
     for o in origins {
-        list.push(mut origs, string.from(o))
+        list.push(mut origs, clone(o))
     }
     let mut meths: List[String] = list.with_capacity(list.len(methods))
     for m in methods {
-        list.push(mut meths, string.from(m))
+        list.push(mut meths, clone(m))
     }
     let mut hdrs: List[String] = list.with_capacity(list.len(allowed_headers))
     for h in allowed_headers {
-        list.push(mut hdrs, string.from(h))
+        list.push(mut hdrs, clone(h))
     }
     CorsPolicy(
         origins: ExactOrigins(take origs),
@@ -186,12 +295,13 @@ pub fn validate_policy(policy: CorsPolicy) -> Result[(), CorsError] noalloc {
             }
         },
         ExactOrigins(allowed) => {
+            let check_star = policy.allow_credentials
             for i in 0u64 .. list.len(allowed) {
                 let raw = string.as_bytes(allowed[i])
                 if !is_valid_origin(raw) {
                     return Error(InvalidOrigin(i))
                 }
-                if policy.allow_credentials && allowed[i] == "*" {
+                if check_star && list.len(raw) == 1 && raw[0] == b'*' {
                     return Error(WildcardWithCredentials)
                 }
             }
@@ -207,11 +317,13 @@ pub fn validate_policy(policy: CorsPolicy) -> Result[(), CorsError] noalloc {
             return Error(InvalidHeaderName(i))
         }
     }
+    let check_star = policy.allow_credentials
     for i in 0u64 .. list.len(policy.exposed_headers) {
-        if policy.allow_credentials && policy.exposed_headers[i] == "*" {
+        let raw = string.as_bytes(policy.exposed_headers[i])
+        if check_star && list.len(raw) == 1 && raw[0] == b'*' {
             return Error(WildcardWithCredentials)
         }
-        if !is_valid_token(string.as_bytes(policy.exposed_headers[i])) {
+        if !is_valid_token(raw) {
             return Error(InvalidHeaderName(i))
         }
     }
@@ -230,211 +342,439 @@ pub fn is_preflight(req: Request) -> bool noalloc {
 pub fn vary_header(policy: CorsPolicy) -> Option[String] {
     match policy.origins {
         AnyOrigin => None,
-        ExactOrigins(_) => Some(string.from("Origin")),
+        ExactOrigins(_) => Some("Origin"),
     }
 }
 
-fn origin_allowed(policy: CorsPolicy, origin: String) -> Option[(String, bool)] {
-    match policy.origins {
-        AnyOrigin => Some((string.from("*"), false)),
-        ExactOrigins(allowed) => {
-            for item in allowed {
-                if item == origin {
-                    return Some((string.from(origin), true))
-                }
-            }
-            None
-        },
-    }
-}
-
-fn method_allowed(policy: CorsPolicy, method: String) -> bool noalloc {
-    for item in policy.methods {
-        if item == method {
+fn header_allowed_list(allowed_headers: List[String], header: Bytes) -> bool noalloc {
+    let n = list.len(header)
+    for item in allowed_headers {
+        let ib = string.as_bytes(item)
+        if list.len(ib) == n && eq_ascii_ci_same_len(ib, header, n) {
             return true
         }
     }
     false
 }
 
-fn header_allowed(policy: CorsPolicy, header: Bytes) -> bool noalloc {
-    if policy.allow_any_header {
-        return true
-    }
-    for item in policy.allowed_headers {
-        if eq_ascii_ci(string.as_bytes(item), header) {
-            return true
-        }
-    }
-    false
-}
-
-type RequestedHeaders {
-    allowed: bool,
-    authorization: bool,
-    names: String
-}
-
-fn parse_request_headers(policy: CorsPolicy, raw: String) -> Result[RequestedHeaders, CorsError] {
+fn check_request_headers_allowlist(
+    allowed_headers: List[String],
+    raw: String,
+) -> Result[bool, CorsError] noalloc {
     let b = string.as_bytes(raw)
     let n = list.len(b)
-    let echo = policy.allow_any_header && policy.allow_credentials
-    let mut names = string.with_capacity(
-        if echo {
-            n
-        } else {
-            0
-        },
-    )
+    let bad_lut = bytebuf.as_bytes(TCHAR_BAD_LUT)
     let mut allowed = true
+    let mut at: u64 = 0
+    while at < n {
+        while at < n && (b[at] == b' ' || b[at] == 9) {
+            at += 1
+        }
+        if at >= n {
+            break
+        }
+        if b[at] == b',' {
+            at += 1
+            continue
+        }
+        let lo = at
+        while at < n && bad_lut[int.widen(b[at])] == 0 {
+            at += 1
+        }
+        let hi = at
+        while at < n && (b[at] == b' ' || b[at] == 9) {
+            at += 1
+        }
+        if hi == lo || (at < n && b[at] != b',') {
+            return Error(InvalidHeaderName(lo))
+        }
+        if allowed {
+            allowed = header_allowed_list(allowed_headers, list.slice(b, lo, hi))
+        }
+        at += 1
+    }
+    Ok(allowed)
+}
+
+fn check_request_headers_any(raw: String) -> Result[bool, CorsError] noalloc {
+    let b = string.as_bytes(raw)
+    let n = list.len(b)
+    let bad_lut = bytebuf.as_bytes(TCHAR_BAD_LUT)
     let mut authorization = false
     let mut at: u64 = 0
     while at < n {
-        let end = match list.find_byte(b, at, n, b',') {
-            Some(pos) => pos,
-            None => n,
+        while at < n && (b[at] == b' ' || b[at] == 9) {
+            at += 1
         }
-        let (lo, hi) = trim_ows(b, at, end)
-        if lo < hi {
-            let slice = list.slice(b, lo, hi)
-            if !is_valid_token(slice) {
-                return Error(InvalidHeaderName(lo))
-            }
-            allowed = allowed && header_allowed(policy, slice)
-            if echo {
-                if string.byte_len(names) != 0 {
-                    string.push(mut names, ", ")
-                }
-                string.push(mut names, string.slice(raw, lo, hi))
-            } else if policy.allow_any_header {
-                authorization = authorization || eq_ascii_ci(slice, b"authorization")
-            }
+        if at >= n {
+            break
         }
-        at = end + 1
+        if b[at] == b',' {
+            at += 1
+            continue
+        }
+        let lo = at
+        while at < n && bad_lut[int.widen(b[at])] == 0 {
+            at += 1
+        }
+        let hi = at
+        while at < n && (b[at] == b' ' || b[at] == 9) {
+            at += 1
+        }
+        if hi == lo || (at < n && b[at] != b',') {
+            return Error(InvalidHeaderName(lo))
+        }
+        if !authorization {
+            authorization = is_authorization(b, lo, hi)
+        }
+        at += 1
     }
-    Ok(RequestedHeaders(allowed, authorization, names: take names))
+    Ok(authorization)
+}
+
+fn echo_request_headers(raw: String) -> Result[String, CorsError] {
+    let b = string.as_bytes(raw)
+    let n = list.len(b)
+    if n == 0 {
+        return Ok("")
+    }
+    let bad_lut = bytebuf.as_bytes(TCHAR_BAD_LUT)
+    let mut at: u64 = 0
+    while at < n && (b[at] == b' ' || b[at] == 9) {
+        at += 1
+    }
+    if at < n && b[at] != b',' {
+        let lo = at
+        while at < n && bad_lut[int.widen(b[at])] == 0 {
+            at += 1
+        }
+        let hi = at
+        while at < n && (b[at] == b' ' || b[at] == 9) {
+            at += 1
+        }
+        if hi == lo || (at < n && b[at] != b',') {
+            return Error(InvalidHeaderName(lo))
+        }
+        if at >= n {
+            if lo == 0 && hi == n {
+                return Ok(clone(raw))
+            }
+            return Ok(string.from(string.slice(raw, lo, hi)))
+        }
+        let mut names = string.with_capacity(n)
+        string.push(mut names, string.slice(raw, lo, hi))
+        at += 1
+        while at < n {
+            while at < n && (b[at] == b' ' || b[at] == 9) {
+                at += 1
+            }
+            if at >= n {
+                break
+            }
+            if b[at] == b',' {
+                at += 1
+                continue
+            }
+            let tlo = at
+            while at < n && bad_lut[int.widen(b[at])] == 0 {
+                at += 1
+            }
+            let thi = at
+            while at < n && (b[at] == b' ' || b[at] == 9) {
+                at += 1
+            }
+            if thi == tlo || (at < n && b[at] != b',') {
+                return Error(InvalidHeaderName(tlo))
+            }
+            string.push(mut names, ", ")
+            string.push(mut names, string.slice(raw, tlo, thi))
+            at += 1
+        }
+        return Ok(take names)
+    }
+    let mut names = string.with_capacity(n)
+    while at < n {
+        while at < n && (b[at] == b' ' || b[at] == 9) {
+            at += 1
+        }
+        if at >= n {
+            break
+        }
+        if b[at] == b',' {
+            at += 1
+            continue
+        }
+        let lo = at
+        while at < n && bad_lut[int.widen(b[at])] == 0 {
+            at += 1
+        }
+        let hi = at
+        while at < n && (b[at] == b' ' || b[at] == 9) {
+            at += 1
+        }
+        if hi == lo || (at < n && b[at] != b',') {
+            return Error(InvalidHeaderName(lo))
+        }
+        if string.byte_len(names) != 0 {
+            string.push(mut names, ", ")
+        }
+        string.push(mut names, string.slice(raw, lo, hi))
+        at += 1
+    }
+    Ok(take names)
+}
+
+fn validate_methods_only(methods: List[String]) -> Result[(), CorsError] noalloc {
+    for i in 0u64 .. list.len(methods) {
+        if !is_valid_token(string.as_bytes(methods[i])) {
+            return Error(InvalidMethod(i))
+        }
+    }
+    Ok(())
+}
+
+fn validate_methods_match(
+    methods: List[String],
+    target: Bytes,
+) -> Result[(bool, u64), CorsError] noalloc {
+    let target_len = list.len(target)
+    let mut matched = false
+    let mut total: u64 = 0
+    for i in 0u64 .. list.len(methods) {
+        let raw = string.as_bytes(methods[i])
+        if !is_valid_token(raw) {
+            return Error(InvalidMethod(i))
+        }
+        let rlen = list.len(raw)
+        total += rlen
+        if !matched && target_len > 0 && rlen == target_len && raw == target {
+            matched = true
+        }
+    }
+    Ok((matched, total))
 }
 
 /// Evaluates an incoming HTTP request against `policy` per the Fetch CORS
 /// protocol. Validates `policy` first so invalid policies (such as wildcard
 /// origin with credentials) are always rejected.
 pub fn evaluate(policy: CorsPolicy, req: Request) -> Result[Decision, CorsError] {
-    validate_policy(policy)?
     let Some(origin) = req.origin else {
+        validate_policy(policy)?
         return Ok(NotCors)
     }
-    if !is_valid_origin(string.as_bytes(origin)) {
+    let origin_bytes = string.as_bytes(origin)
+    let mut origin_matched = false
+    let mut vary_origin = false
+    match policy.origins {
+        AnyOrigin => {
+            if policy.allow_credentials {
+                return Error(WildcardWithCredentials)
+            }
+            origin_matched = true
+        },
+        ExactOrigins(allowed) => {
+            vary_origin = true
+            let check_star = policy.allow_credentials
+            let olen = list.len(origin_bytes)
+            for i in 0u64 .. list.len(allowed) {
+                let raw = string.as_bytes(allowed[i])
+                if !is_valid_origin(raw) {
+                    return Error(InvalidOrigin(i))
+                }
+                let rlen = list.len(raw)
+                if check_star && rlen == 1 && raw[0] == b'*' {
+                    return Error(WildcardWithCredentials)
+                }
+                if !origin_matched && rlen == olen && raw == origin_bytes {
+                    origin_matched = true
+                }
+            }
+        },
+    }
+    if req.method == "OPTIONS" {
+        if let Some(raw_req_method) = req.access_control_request_method {
+            let mb = string.as_bytes(raw_req_method)
+            let (mlo, mhi) = trim_ows(mb, 0, list.len(mb))
+            let req_method_bytes = list.slice(mb, mlo, mhi)
+            let (
+                method_matched,
+                methods_bytes,
+            ) = validate_methods_match(policy.methods, req_method_bytes)?
+            let mut allowed_hdrs_bytes: u64 = 0
+            for i in 0u64 .. list.len(policy.allowed_headers) {
+                let raw = string.as_bytes(policy.allowed_headers[i])
+                if !is_valid_token(raw) {
+                    return Error(InvalidHeaderName(i))
+                }
+                allowed_hdrs_bytes += list.len(raw)
+            }
+            let check_star = policy.allow_credentials
+            for i in 0u64 .. list.len(policy.exposed_headers) {
+                let raw = string.as_bytes(policy.exposed_headers[i])
+                if check_star && list.len(raw) == 1 && raw[0] == b'*' {
+                    return Error(WildcardWithCredentials)
+                }
+                if !is_valid_token(raw) {
+                    return Error(InvalidHeaderName(i))
+                }
+            }
+            if (!vary_origin || !origin_matched) && !is_valid_origin(origin_bytes) {
+                return Error(InvalidOrigin(0))
+            }
+            if !origin_matched {
+                return Ok(PreflightRejected(reason: OriginNotAllowed, vary: VARY_PREFLIGHT))
+            }
+            if mlo == mhi {
+                return Ok(PreflightRejected(reason: MissingRequestMethod, vary: VARY_PREFLIGHT))
+            }
+            if !method_matched {
+                if !is_valid_token(req_method_bytes) {
+                    return Error(InvalidMethod(mlo))
+                }
+                return Ok(PreflightRejected(reason: MethodNotAllowed, vary: VARY_PREFLIGHT))
+            }
+            let mut authorization = false
+            let mut echoed_names: String = ""
+            if let Some(raw_hdrs) = req.access_control_request_headers {
+                if !policy.allow_any_header {
+                    if !check_request_headers_allowlist(policy.allowed_headers, raw_hdrs)? {
+                        return Ok(PreflightRejected(reason: HeaderNotAllowed, vary: VARY_PREFLIGHT))
+                    }
+                } else if !policy.allow_credentials {
+                    authorization = check_request_headers_any(raw_hdrs)?
+                } else {
+                    echoed_names = echo_request_headers(raw_hdrs)?
+                }
+            }
+            let emit_origin = if vary_origin {
+                clone(origin)
+            } else {
+                "*"
+            }
+            let has_methods = list.len(policy.methods) > 0
+            let has_allow_headers = if policy.allow_any_header {
+                !policy.allow_credentials || string.byte_len(echoed_names) > 0
+            } else {
+                list.len(policy.allowed_headers) > 0
+            }
+            let mut cap: u64 = 2
+            if policy.allow_credentials {
+                cap += 1
+            }
+            if has_methods {
+                cap += 1
+            }
+            if has_allow_headers {
+                cap += 1
+            }
+            if policy.max_age_secs != None {
+                cap += 1
+            }
+            let mut headers: List[(String, String)] = list.with_capacity(cap)
+            list.push(mut headers, ("Access-Control-Allow-Origin", take emit_origin))
+            if policy.allow_credentials {
+                list.push(mut headers, ("Access-Control-Allow-Credentials", "true"))
+            }
+            if has_methods {
+                list.push(
+                    mut headers,
+                    (
+                        "Access-Control-Allow-Methods",
+                        join_comma_sized(policy.methods, methods_bytes),
+                    ),
+                )
+            }
+            if policy.allow_any_header {
+                if !policy.allow_credentials {
+                    // Fetch: `*` never covers Authorization, which must be listed by name.
+                    list.push(
+                        mut headers,
+                        (
+                            "Access-Control-Allow-Headers",
+                            if authorization {
+                                "*, Authorization"
+                            } else {
+                                "*"
+                            },
+                        ),
+                    )
+                } else if string.byte_len(echoed_names) > 0 {
+                    list.push(mut headers, ("Access-Control-Allow-Headers", take echoed_names))
+                }
+            } else if list.len(policy.allowed_headers) > 0 {
+                list.push(
+                    mut headers,
+                    (
+                        "Access-Control-Allow-Headers",
+                        join_comma_sized(policy.allowed_headers, allowed_hdrs_bytes),
+                    ),
+                )
+            }
+            if let Some(secs) = policy.max_age_secs {
+                list.push(mut headers, ("Access-Control-Max-Age", "\(secs)"))
+            }
+            list.push(mut headers, ("Vary", VARY_PREFLIGHT))
+            return Ok(PreflightAllowed(headers: take headers))
+        }
+    }
+    validate_methods_only(policy.methods)?
+    for i in 0u64 .. list.len(policy.allowed_headers) {
+        if !is_valid_token(string.as_bytes(policy.allowed_headers[i])) {
+            return Error(InvalidHeaderName(i))
+        }
+    }
+    let mut exposed_hdrs_bytes: u64 = 0
+    let check_star = policy.allow_credentials
+    for i in 0u64 .. list.len(policy.exposed_headers) {
+        let raw = string.as_bytes(policy.exposed_headers[i])
+        if check_star && list.len(raw) == 1 && raw[0] == b'*' {
+            return Error(WildcardWithCredentials)
+        }
+        if !is_valid_token(raw) {
+            return Error(InvalidHeaderName(i))
+        }
+        exposed_hdrs_bytes += list.len(raw)
+    }
+    if (!vary_origin || !origin_matched) && !is_valid_origin(origin_bytes) {
         return Error(InvalidOrigin(0))
     }
-    let preflight = is_preflight(req)
-    let Some((emit_origin, vary_origin)) = origin_allowed(policy, origin) else {
-        if preflight {
-            return Ok(PreflightRejected(
-                reason: OriginNotAllowed,
-                vary: string.from(VARY_PREFLIGHT),
-            ))
-        }
-        return Ok(SimpleRejected(reason: OriginNotAllowed, vary: string.from("Origin")))
+    if !origin_matched {
+        return Ok(SimpleRejected(reason: OriginNotAllowed, vary: "Origin"))
     }
-    if !preflight {
-        let mut headers: List[(String, String)] = list.new()
-        list.push(mut headers, (string.from("Access-Control-Allow-Origin"), take emit_origin))
-        if policy.allow_credentials {
-            list.push(
-                mut headers,
-                (string.from("Access-Control-Allow-Credentials"), string.from("true")),
-            )
-        }
-        if list.len(policy.exposed_headers) > 0 {
-            list.push(
-                mut headers,
-                (string.from("Access-Control-Expose-Headers"), join_comma(policy.exposed_headers)),
-            )
-        }
-        if vary_origin {
-            list.push(mut headers, (string.from("Vary"), string.from("Origin")))
-        }
-        return Ok(SimpleAllowed(headers: take headers))
+    let emit_origin = if vary_origin {
+        clone(origin)
+    } else {
+        "*"
     }
-    let Some(raw_req_method) = req.access_control_request_method else {
-        return Ok(PreflightRejected(
-            reason: MissingRequestMethod,
-            vary: string.from(VARY_PREFLIGHT),
-        ))
-    }
-    let mb = string.as_bytes(raw_req_method)
-    let (mlo, mhi) = trim_ows(mb, 0, list.len(mb))
-    if mlo == mhi {
-        return Ok(PreflightRejected(
-            reason: MissingRequestMethod,
-            vary: string.from(VARY_PREFLIGHT),
-        ))
-    }
-    let mslice = list.slice(mb, mlo, mhi)
-    if !is_valid_token(mslice) {
-        return Error(InvalidMethod(mlo))
-    }
-    let req_method = string.slice(raw_req_method, mlo, mhi)
-    if !method_allowed(policy, req_method) {
-        return Ok(PreflightRejected(reason: MethodNotAllowed, vary: string.from(VARY_PREFLIGHT)))
-    }
-    let requested_headers = match req.access_control_request_headers {
-        Some(raw_hdrs) => parse_request_headers(policy, raw_hdrs)?,
-        None => RequestedHeaders(allowed: true, authorization: false, names: string.new()),
-    }
-    if !requested_headers.allowed {
-        return Ok(PreflightRejected(reason: HeaderNotAllowed, vary: string.from(VARY_PREFLIGHT)))
-    }
-    let mut headers: List[(String, String)] = list.new()
-    list.push(mut headers, (string.from("Access-Control-Allow-Origin"), take emit_origin))
+    let has_exposed = list.len(policy.exposed_headers) > 0
+    let mut cap: u64 = 1
     if policy.allow_credentials {
+        cap += 1
+    }
+    if has_exposed {
+        cap += 1
+    }
+    if vary_origin {
+        cap += 1
+    }
+    let mut headers: List[(String, String)] = list.with_capacity(cap)
+    list.push(mut headers, ("Access-Control-Allow-Origin", take emit_origin))
+    if policy.allow_credentials {
+        list.push(mut headers, ("Access-Control-Allow-Credentials", "true"))
+    }
+    if has_exposed {
         list.push(
             mut headers,
-            (string.from("Access-Control-Allow-Credentials"), string.from("true")),
+            (
+                "Access-Control-Expose-Headers",
+                join_comma_sized(policy.exposed_headers, exposed_hdrs_bytes),
+            ),
         )
     }
-    if list.len(policy.methods) > 0 {
-        list.push(
-            mut headers,
-            (string.from("Access-Control-Allow-Methods"), join_comma(policy.methods)),
-        )
+    if vary_origin {
+        list.push(mut headers, ("Vary", "Origin"))
     }
-    if policy.allow_any_header {
-        if !policy.allow_credentials {
-            // Fetch: `*` never covers Authorization, which must be listed by name.
-            let named = requested_headers.authorization
-            list.push(
-                mut headers,
-                (
-                    string.from("Access-Control-Allow-Headers"),
-                    string.from(
-                        if named {
-                            "*, Authorization"
-                        } else {
-                            "*"
-                        },
-                    ),
-                ),
-            )
-        } else if string.byte_len(requested_headers.names) > 0 {
-            let RequestedHeaders(
-                allowed: _,
-                authorization: _,
-                names: take names,
-            ) = take requested_headers
-            list.push(mut headers, (string.from("Access-Control-Allow-Headers"), take names))
-        }
-    } else if list.len(policy.allowed_headers) > 0 {
-        list.push(
-            mut headers,
-            (string.from("Access-Control-Allow-Headers"), join_comma(policy.allowed_headers)),
-        )
-    }
-    if let Some(secs) = policy.max_age_secs {
-        list.push(mut headers, (string.from("Access-Control-Max-Age"), "\(secs)"))
-    }
-    list.push(mut headers, (string.from("Vary"), string.from(VARY_PREFLIGHT)))
-    Ok(PreflightAllowed(headers: take headers))
+    Ok(SimpleAllowed(headers: take headers))
 }
 
 // The field's value. A repeated or non-UTF-8 field reads as empty, which no
@@ -444,11 +784,11 @@ fn single(req: std.http.Request, name: Bytes) -> Option[String] {
         return None
     }
     if let Some(_) = std.http.field_at(req, name, 1) {
-        return Some(string.new())
+        return Some("")
     }
     match string.view_utf8(value) {
         Some(text) => Some(string.from(text)),
-        None => Some(string.new()),
+        None => Some(""),
     }
 }
 
