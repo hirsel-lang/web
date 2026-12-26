@@ -195,25 +195,83 @@ pub fn parse_list(input: Bytes, max_tags: u64) -> Result[TagList, Error] {
     Ok(Tags(take tags))
 }
 
+fn matches_tag_list(
+    header: Bytes,
+    current: Option[ETag],
+    strong: bool,
+    max_tags: u64,
+) -> Result[bool, Error] noalloc {
+    let end = trim_ows_end(header, 0, list.len(header))
+    let mut at = skip_ows(header, 0, end)
+    if at >= end {
+        return Error(Invalid(at))
+    }
+    if at + 1 == end && header[at] == b'*' {
+        return Ok(current != None)
+    }
+    let mut count: u64 = 0
+    let mut matched = false
+    while at < end {
+        at = skip_ows(header, at, end)
+        if at >= end {
+            break
+        }
+        if header[at] == b',' {
+            at += 1
+            continue
+        }
+        if count == max_tags {
+            return Error(TooMany)
+        }
+        let mut is_weak = false
+        if at + 2 <= end && header[at] == b'W' && header[at + 1] == b'/' {
+            is_weak = true
+            at += 2
+        }
+        if at >= end || header[at] != b'"' {
+            return Error(Invalid(at))
+        }
+        let content_start = at + 1
+        at = content_start
+        while at < end && header[at] != b'"' {
+            if !is_etagc(header[at]) {
+                return Error(Invalid(at))
+            }
+            at += 1
+        }
+        if at >= end {
+            return Error(Invalid(end))
+        }
+        let content_end = at
+        let next = at + 1
+        count += 1
+        if !matched {
+            if let Some(cur) = current {
+                if (!strong || (!is_weak && !cur.weak))
+                    && list.slice(header, content_start, content_end) == cur.tag {
+                    matched = true
+                }
+            }
+        }
+        at = skip_ows(header, next, end)
+        if at < end {
+            if header[at] != b',' {
+                return Error(Invalid(at))
+            }
+            at += 1
+        }
+    }
+    if count == 0 {
+        return Error(Invalid(0))
+    }
+    Ok(matched)
+}
+
 /// Evaluates an `If-Match` precondition (RFC 9110 §13.1.1) using **strong**
 /// comparison. Returns `Ok(true)` if the precondition holds (proceed), or
 /// `Ok(false)` if it fails (`412 Precondition Failed`).
 pub fn check_if_match(header: Bytes, current: Option[ETag], max_tags: u64) -> Result[bool, Error] {
-    let parsed = parse_list(header, max_tags)?
-    let Some(cur) = current else {
-        return Ok(false)
-    }
-    match parsed {
-        AnyTag => Ok(true),
-        Tags(tags) => {
-            for t in tags {
-                if strong_eq(t, cur) {
-                    return Ok(true)
-                }
-            }
-            Ok(false)
-        },
-    }
+    matches_tag_list(header, current, true, max_tags)
 }
 
 /// Evaluates an `If-None-Match` precondition (RFC 9110 §13.1.2) using **weak**
@@ -224,20 +282,9 @@ pub fn check_if_none_match(
     current: Option[ETag],
     max_tags: u64,
 ) -> Result[bool, Error] {
-    let parsed = parse_list(header, max_tags)?
-    let Some(cur) = current else {
-        return Ok(true)
-    }
-    match parsed {
-        AnyTag => Ok(false),
-        Tags(tags) => {
-            for t in tags {
-                if weak_eq(t, cur) {
-                    return Ok(false)
-                }
-            }
-            Ok(true)
-        },
+    match matches_tag_list(header, current, false, max_tags) {
+        Ok(matched) => Ok(!matched),
+        Error(e) => Error(e),
     }
 }
 

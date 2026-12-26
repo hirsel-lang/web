@@ -853,60 +853,80 @@ pub fn jar_store(
     header_value: Bytes,
 ) -> Result[bool, Error] {
     let sc = parse_set_cookie_agent(header_value)?
-    let mut parsed = set_cookie_to_owned(header_value, sc)?
-    let name_bytes = string.as_bytes(parsed.name)
+    let name_bytes = list.slice(header_value, sc.name.start, sc.name.end)
+    let Some(name_view) = string.view_utf8(name_bytes) else {
+        return Error(Invalid(sc.name.start))
+    }
+    let Some(
+        val_view,
+    ) = string.view_utf8(list.slice(header_value, sc.value.start, sc.value.end)) else {
+        return Error(Invalid(sc.value.start))
+    }
+    let dom_view = match sc.domain {
+        Some(d) => match string.view_utf8(list.slice(header_value, d.start, d.end)) {
+            Some(v) => v,
+            None => return Error(Invalid(d.start)),
+        },
+        None => "",
+    }
+    let path_view = match sc.path {
+        Some(p) => match string.view_utf8(list.slice(header_value, p.start, p.end)) {
+            Some(v) => v,
+            None => return Error(Invalid(p.start)),
+        },
+        None => "",
+    }
     if starts_with_ascii_ci(name_bytes, b"__host-") {
-        if !is_secure || !parsed.secure || parsed.domain != None {
+        if !is_secure || !sc.secure || sc.domain != None {
             return Ok(false)
         }
-        match parsed.path {
-            Some(p) if p == "/" => {},
-            _ => return Ok(false),
+        if sc.path == None || path_view != "/" {
+            return Ok(false)
         }
     } else if starts_with_ascii_ci(name_bytes, b"__secure-") {
-        if !is_secure || !parsed.secure {
+        if !is_secure || !sc.secure {
             return Ok(false)
         }
     }
-    if parsed.partitioned && (!is_secure || !parsed.secure) {
+    if sc.partitioned && (!is_secure || !sc.secure) {
         return Ok(false)
     }
-    if parsed.secure && !is_secure {
+    if sc.secure && !is_secure {
         return Ok(false)
     }
-    let canon_host = ascii_lowercase(request_host)
-    if string.byte_len(canon_host) == 0 {
+    if string.byte_len(request_host) == 0 {
         return Ok(false)
     }
-    let (domain, host_only) = match replace(mut parsed.domain, None) {
-        Some(take d) => {
-            if !valid_jar_domain(string.as_bytes(d)) {
-                return Ok(false)
-            }
-            if !domain_matches(canon_host, d) {
-                return Ok(false)
-            }
-            let narrow = is_ip_host(string.as_bytes(canon_host)) || !has_dot(d)
-            if narrow && string.byte_len(d) != string.byte_len(canon_host) {
-                return Ok(false)
-            }
-            (take d, narrow)
-        },
-        None => (take canon_host, true),
+    let (domain, host_only) = if sc.domain != None {
+        let dom_bytes = string.as_bytes(dom_view)
+        if !valid_jar_domain(dom_bytes) {
+            return Ok(false)
+        }
+        if !domain_matches(request_host, dom_view) {
+            return Ok(false)
+        }
+        let narrow = is_ip_host(string.as_bytes(request_host)) || !has_dot(dom_view)
+        if narrow && list.len(dom_bytes) != string.byte_len(request_host) {
+            return Ok(false)
+        }
+        (ascii_lowercase(dom_view), narrow)
+    } else {
+        (ascii_lowercase(request_host), true)
     }
-    let path = match replace(mut parsed.path, None) {
-        Some(take p) => take p,
-        None => default_path(request_path),
+    let path = if sc.path != None {
+        string.from(path_view)
+    } else {
+        default_path(request_path)
     }
     let mut expired = false
     let mut expiry: Option[i64] = None
-    if let Some(ma) = parsed.max_age {
+    if let Some(ma) = sc.max_age {
         if ma <= 0 {
             expired = true
         } else {
             expiry = Some(saturating_add_i64(now_unix_secs, ma))
         }
-    } else if let Some(exp) = parsed.expires {
+    } else if let Some(exp) = sc.expires {
         let exp_secs = std.time.unix_secs(exp)
         if exp_secs <= now_unix_secs {
             expired = true
@@ -914,10 +934,10 @@ pub fn jar_store(
             expiry = Some(exp_secs)
         }
     }
-    if !is_secure && covers_secure(j, parsed.name, domain, path, now_unix_secs) {
+    if !is_secure && covers_secure(j, name_view, domain, path, now_unix_secs) {
         return Ok(false)
     }
-    let existing = matching_index(j.entries, parsed.name, domain, path)
+    let existing = matching_index(j.entries, name_view, domain, path)
     if expired {
         if let Some(i) = existing {
             let _ = list.swap_remove(mut j.entries, i)
@@ -933,15 +953,15 @@ pub fn jar_store(
         },
     }
     let entry = StoredCookie(
-        name: replace(mut parsed.name, string.new()),
-        value: replace(mut parsed.value, string.new()),
+        name: string.from(name_view),
+        value: string.from(val_view),
         domain: take domain,
         host_only: host_only,
         path: take path,
-        secure: parsed.secure,
-        http_only: parsed.http_only,
-        same_site: parsed.same_site,
-        partitioned: parsed.partitioned,
+        secure: sc.secure,
+        http_only: sc.http_only,
+        same_site: sc.same_site,
+        partitioned: sc.partitioned,
         expiry_unix_secs: expiry,
         creation_seq: seq,
     )
@@ -984,19 +1004,46 @@ fn match_order(a: CookieMatch, b: CookieMatch) -> Order noalloc {
     }
 }
 
-/// Returns all `(name, value)` pairs matching the given request context and
-/// timestamp, ordered per RFC 6265 §5.4 (longer paths first, then earlier
-/// creation order).
-pub fn jar_match(
+fn has_ascii_upper(s: String) -> bool noalloc {
+    let b = string.as_bytes(s)
+    for i in 0u64 .. list.len(b) {
+        if b[i] >= b'A' && b[i] <= b'Z' {
+            return true
+        }
+    }
+    false
+}
+
+fn domain_matches_canon(h: Bytes, d: Bytes, host_is_ip: bool) -> bool noalloc {
+    let hlen = list.len(h)
+    let dlen = list.len(d)
+    if hlen == 0 || dlen == 0 || dlen > hlen {
+        return false
+    }
+    if hlen == dlen {
+        return h == d
+    }
+    if host_is_ip {
+        return false
+    }
+    let offset = hlen - dlen
+    h[offset - 1] == b'.' && list.slice(h, offset, hlen) == d
+}
+
+fn jar_match_indices_host(
     j: CookieJar,
-    request_host: String,
+    canon_host: String,
     request_path: String,
     is_secure: bool,
     now_unix_secs: i64,
-) -> List[(String, String)] {
-    let canon_host = ascii_lowercase(request_host)
-    let mut matches: List[CookieMatch] = list.with_capacity(order.min(list.len(j.entries), 64))
-    for i in 0u64 .. list.len(j.entries) {
+) -> List[CookieMatch] {
+    let total = list.len(j.entries)
+    let empty_req_path = string.byte_len(request_path) == 0
+    let host_bytes = string.as_bytes(canon_host)
+    let host_is_ip = is_ip_host(host_bytes)
+    let mut matches: List[CookieMatch] = list.new()
+    let mut reserved = false
+    for i in 0u64 .. total {
         let expired = match j.entries[i].expiry_unix_secs {
             Some(exp) => exp <= now_unix_secs,
             None => false,
@@ -1010,19 +1057,23 @@ pub fn jar_match(
         let dom_ok = if j.entries[i].host_only {
             canon_host == j.entries[i].domain
         } else {
-            domain_matches(canon_host, j.entries[i].domain)
+            domain_matches_canon(host_bytes, string.as_bytes(j.entries[i].domain), host_is_ip)
         }
         if !dom_ok {
             continue
         }
         let path = view j.entries[i].path
-        let path_ok = if string.byte_len(request_path) == 0 {
+        let path_ok = if empty_req_path {
             path == "/"
         } else {
             path_matches(request_path, path)
         }
         if !path_ok {
             continue
+        }
+        if !reserved {
+            list.reserve(mut matches, order.min(total - i, 64))
+            reserved = true
         }
         list.push(
             mut matches,
@@ -1047,6 +1098,42 @@ pub fn jar_match(
             matches[pos] = key
         }
     }
+    take matches
+}
+
+fn jar_match_indices(
+    j: CookieJar,
+    request_host: String,
+    request_path: String,
+    is_secure: bool,
+    now_unix_secs: i64,
+) -> List[CookieMatch] {
+    if list.len(j.entries) == 0 {
+        return list.new()
+    }
+    if has_ascii_upper(request_host) {
+        let canon_host = ascii_lowercase(request_host)
+        jar_match_indices_host(j, canon_host, request_path, is_secure, now_unix_secs)
+    } else {
+        jar_match_indices_host(j, request_host, request_path, is_secure, now_unix_secs)
+    }
+}
+
+/// Returns all `(name, value)` pairs matching the given request context and
+/// timestamp, ordered per RFC 6265 §5.4 (longer paths first, then earlier
+/// creation order).
+pub fn jar_match(
+    j: CookieJar,
+    request_host: String,
+    request_path: String,
+    is_secure: bool,
+    now_unix_secs: i64,
+) -> List[(String, String)] {
+    let matches = jar_match_indices(j, request_host, request_path, is_secure, now_unix_secs)
+    let n = list.len(matches)
+    if n == 0 {
+        return list.new()
+    }
     let mut out: List[(String, String)] = list.with_capacity(n)
     for m in matches {
         let c = view j.entries[m.index]
@@ -1064,19 +1151,25 @@ pub fn jar_cookie_header(
     is_secure: bool,
     now_unix_secs: i64,
 ) -> String {
-    let pairs = jar_match(j, request_host, request_path, is_secure, now_unix_secs)
-    let mut size = int.saturating_sub(list.len(pairs) * 2, 2)
-    for pair in pairs {
-        size += string.byte_len(pair.0) + 1 + string.byte_len(pair.1)
+    let matches = jar_match_indices(j, request_host, request_path, is_secure, now_unix_secs)
+    let n = list.len(matches)
+    if n == 0 {
+        return string.new()
+    }
+    let mut size = n * 2 - 2
+    for m in matches {
+        let c = view j.entries[m.index]
+        size += string.byte_len(c.name) + 1 + string.byte_len(c.value)
     }
     let mut out = string.with_capacity(size)
-    for i in 0u64 .. list.len(pairs) {
+    for i in 0u64 .. n {
         if i > 0 {
             string.push(mut out, "; ")
         }
-        string.push(mut out, pairs[i].0)
+        let c = view j.entries[matches[i].index]
+        string.push(mut out, c.name)
         string.push_char(mut out, '=')
-        string.push(mut out, pairs[i].1)
+        string.push(mut out, c.value)
     }
     take out
 }

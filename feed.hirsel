@@ -75,10 +75,12 @@ pub opaque type Hub: send {
     limits: Limits,
     rows: List[Option[Arc[Bytes]]],
     oldest: u64,
+    oldest_row: u64,
     next: u64,
     held: u64,
     ending: Option[Ending],
     slots: List[Option[Slot]],
+    waiting_count: u64,
 }
 
 /// One client's place in the feed. Dropping it frees the place.
@@ -136,10 +138,12 @@ pub fn open(epoch: String, first: u64, limits: Limits) -> Result[(Feed, Hub), Se
         limits,
         rows: take rows,
         oldest: first,
+        oldest_row: first % limits.events,
         next: first,
         held: 0,
         ending: None,
         slots: take slots,
+        waiting_count: 0,
     )
     Ok((Feed(inbox: take inbox), take hub))
 }
@@ -180,10 +184,7 @@ pub fn run(take hub: Hub) waits {
                 let _ = channel.try_send(reply, join(mut h, from))
             },
             Next(slot, wanted) => {
-                if let Some(mut place) = h.slots[slot] {
-                    place.waiting = Some(wanted)
-                }
-                answer(mut h, slot)
+                request_next(mut h, slot, wanted)
             },
         }
     }
@@ -201,24 +202,122 @@ fn store_event(mut h: Hub, name: Option[String], data: Bytes) -> Result[u64, Pub
         return Error(Encoding(TooLarge))
     }
     while h.next - h.oldest == h.limits.events || size > h.limits.bytes - h.held {
-        let at = h.oldest % h.limits.events
-        if let Some(take old) = replace(mut h.rows[at], None) {
+        if let Some(take old) = replace(mut h.rows[h.oldest_row], None) {
             h.held -= list.len(old)
         }
         h.oldest += 1
+        let next_oldest_row = h.oldest_row + 1
+        h.oldest_row = if next_oldest_row == h.limits.events {
+            0
+        } else {
+            next_oldest_row
+        }
     }
     let mut out = sse.buffer(size)
     sse.event(mut out, name, id, data) ?=> Encoding
-    h.rows[number % h.limits.events] = Some(arc.new(sse.into_bytes(take out)))
+    let row = arc.new(sse.into_bytes(take out))
+    let sum = h.oldest_row + (number - h.oldest)
+    let row_idx = if sum >= h.limits.events {
+        sum - h.limits.events
+    } else {
+        sum
+    }
     h.held += size
     h.next += 1
-    wake(mut h)
+    if h.waiting_count != 0 {
+        wake_event(mut h, number, row)
+    }
+    h.rows[row_idx] = Some(take row)
     Ok(number)
 }
 
+fn request_next(mut h: Hub, slot: u64, wanted: u64) {
+    if let Some(mut place) = h.slots[slot] {
+        if wanted >= h.oldest && wanted < h.next {
+            let sum = h.oldest_row + (wanted - h.oldest)
+            let row_idx = if sum >= h.limits.events {
+                sum - h.limits.events
+            } else {
+                sum
+            }
+            if let Some(row) = h.rows[row_idx] {
+                if place.waiting != None {
+                    h.waiting_count -= 1
+                    place.waiting = None
+                }
+                let _ = channel.try_send(place.answers, Event(arc.share(row)))
+                return
+            }
+        } else if wanted < h.oldest {
+            if place.waiting != None {
+                h.waiting_count -= 1
+                place.waiting = None
+            }
+            let _ = channel.try_send(place.answers, Broke)
+            return
+        } else {
+            match h.ending {
+                Some(Complete) => {
+                    if place.waiting != None {
+                        h.waiting_count -= 1
+                        place.waiting = None
+                    }
+                    let _ = channel.try_send(place.answers, End)
+                    return
+                },
+                Some(Failed) => {
+                    if place.waiting != None {
+                        h.waiting_count -= 1
+                        place.waiting = None
+                    }
+                    let _ = channel.try_send(place.answers, Broke)
+                    return
+                },
+                None => {},
+            }
+        }
+        if place.waiting == None {
+            h.waiting_count += 1
+        }
+        place.waiting = Some(wanted)
+    }
+}
+
+fn wake_event(mut h: Hub, number: u64, row: Arc[Bytes]) {
+    for slot in 0u64 .. list.len(h.slots) {
+        let mut fallback = false
+        if let Some(mut place) = h.slots[slot] {
+            if let Some(wanted) = place.waiting {
+                if wanted == number {
+                    h.waiting_count -= 1
+                    place.waiting = None
+                    let _ = channel.try_send(place.answers, Event(arc.share(row)))
+                    if h.waiting_count == 0 {
+                        return
+                    }
+                } else {
+                    fallback = true
+                }
+            }
+        }
+        if fallback {
+            answer(mut h, slot)
+            if h.waiting_count == 0 {
+                return
+            }
+        }
+    }
+}
+
 fn wake(mut h: Hub) {
+    if h.waiting_count == 0 {
+        return
+    }
     for slot in 0u64 .. list.len(h.slots) {
         answer(mut h, slot)
+        if h.waiting_count == 0 {
+            return
+        }
     }
 }
 
@@ -234,7 +333,13 @@ fn answer(mut h: Hub, slot: u64) {
     let reply: Answer = if wanted < h.oldest {
         Broke
     } else if wanted < h.next {
-        let Some(row) = h.rows[wanted % h.limits.events] else {
+        let sum = h.oldest_row + (wanted - h.oldest)
+        let row_idx = if sum >= h.limits.events {
+            sum - h.limits.events
+        } else {
+            sum
+        }
+        let Some(row) = h.rows[row_idx] else {
             return
         }
         Event(arc.share(row))
@@ -246,6 +351,7 @@ fn answer(mut h: Hub, slot: u64) {
         }
     }
     if let Some(mut place) = h.slots[slot] {
+        h.waiting_count -= 1
         place.waiting = None
         let _ = channel.try_send(place.answers, take reply)
     }
@@ -306,14 +412,17 @@ fn join(mut h: Hub, from: From) -> Result[Place, Refusal] {
 // queued before the request that reuses the slot, so it is already handled.
 fn free_slot(mut h: Hub) -> Option[u64] {
     for i in 0u64 .. list.len(h.slots) {
-        let gone = match h.slots[i] {
-            None => true,
+        let (gone, was_waiting) = match h.slots[i] {
+            None => (true, false),
             Some(place) => match channel.try_receive(place.alive) {
-                Error(Closed) => true,
-                _ => false,
+                Error(Closed) => (true, place.waiting != None),
+                _ => (false, false),
             },
         }
         if gone {
+            if was_waiting {
+                h.waiting_count -= 1
+            }
             h.slots[i] = None
             return Some(i)
         }

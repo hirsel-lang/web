@@ -170,8 +170,13 @@ fn parse_quoted_string(data: Bytes, start: u64, end: u64) -> Result[(String, u64
 /// preserving order and lowercasing directive names.
 pub fn parse_directives(input: Bytes, max_directives: u64) -> Result[List[Directive], Error] {
     let n = list.len(input)
+    if n == 0 {
+        return Ok(list.new())
+    }
     let mut at: u64 = 0
-    let mut out: List[Directive] = list.new()
+    let mut out: List[
+        Directive,
+    ] = list.with_capacity(order.min(max_directives, order.min(n / 8 + 1, 16)))
     while at < n {
         at = skip_ows(input, at, n)
         if at >= n {
@@ -276,8 +281,20 @@ pub fn private_revalidate() -> CacheControl noalloc {
     take cc
 }
 
-fn parse_delta_seconds(val: String, pos: u64) -> Result[u64, Error] noalloc {
-    let raw = string.as_bytes(val)
+fn eq_ascii_ci(a: Bytes, lower: Bytes) -> bool noalloc {
+    let n = list.len(lower)
+    if list.len(a) != n {
+        return false
+    }
+    for i in 0u64 .. n {
+        if int.to_ascii_lower(a[i]) != lower[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn parse_delta_seconds_bytes(raw: Bytes, pos: u64) -> Result[u64, Error] noalloc {
     let n = list.len(raw)
     if n == 0 {
         return Error(InvalidDeltaSeconds(pos))
@@ -289,14 +306,53 @@ fn parse_delta_seconds(val: String, pos: u64) -> Result[u64, Error] noalloc {
     }
     match int.parse_decimal_span(raw, 0, n, 18446744073709551615) {
         Ok(secs) => Ok(secs),
-        // RFC 9111 §1.2.2: valid all-digit delta-seconds exceeding representable
-        // range saturates to the greatest representable value.
         Error(_) => Ok(18446744073709551615),
     }
 }
 
-fn append_field_list(mut out: List[String], raw_list: String, pos: u64) -> Result[(), Error] {
-    let b = string.as_bytes(raw_list)
+fn parse_opt_delta(
+    has_val: bool,
+    val_raw: Bytes,
+    val_owned: Option[String],
+    pos: u64,
+) -> Result[u64, Error] noalloc {
+    if !has_val {
+        return Error(InvalidDeltaSeconds(pos))
+    }
+    match val_owned {
+        Some(s) => parse_delta_seconds_bytes(string.as_bytes(s), pos),
+        None => parse_delta_seconds_bytes(val_raw, pos),
+    }
+}
+
+fn validate_field_list_bytes(b: Bytes, pos: u64) -> Result[(), Error] noalloc {
+    let n = list.len(b)
+    let mut at: u64 = 0
+    while at < n {
+        let end = match list.find_byte(b, at, n, b',') {
+            Some(i) => i,
+            None => n,
+        }
+        let lo = skip_ows(b, at, end)
+        let mut hi = end
+        while hi > lo && (b[hi - 1] == b' ' || b[hi - 1] == 9) {
+            hi -= 1
+        }
+        if lo < hi {
+            if !is_valid_token(list.slice(b, lo, hi)) {
+                return Error(Invalid(pos))
+            }
+        }
+        at = if end == n {
+            n
+        } else {
+            end + 1
+        }
+    }
+    Ok(())
+}
+
+fn append_field_list_bytes(mut out: List[String], b: Bytes, pos: u64) -> Result[(), Error] {
     let n = list.len(b)
     let mut at: u64 = 0
     while at < n {
@@ -314,7 +370,10 @@ fn append_field_list(mut out: List[String], raw_list: String, pos: u64) -> Resul
             if !is_valid_token(slice) {
                 return Error(Invalid(pos))
             }
-            list.push(mut out, string.from(string.slice(raw_list, lo, hi)))
+            let Some(v) = string.view_utf8(slice) else {
+                return Error(Invalid(pos))
+            }
+            list.push(mut out, string.from(v))
         }
         at = if end == n {
             n
@@ -325,247 +384,441 @@ fn append_field_list(mut out: List[String], raw_list: String, pos: u64) -> Resul
     Ok(())
 }
 
+fn apply_field_directive(
+    mut fields: List[String],
+    whole: bool,
+    has_val: bool,
+    val_raw: Bytes,
+    val_owned: Option[String],
+    pos: u64,
+) -> Result[(), Error] {
+    if has_val {
+        if whole {
+            match val_owned {
+                Some(s) => validate_field_list_bytes(string.as_bytes(s), pos)?,
+                None => validate_field_list_bytes(val_raw, pos)?,
+            }
+        } else {
+            match val_owned {
+                Some(s) => append_field_list_bytes(mut fields, string.as_bytes(s), pos)?,
+                None => append_field_list_bytes(mut fields, val_raw, pos)?,
+            }
+        }
+    }
+    if whole || !has_val {
+        list.clear(mut fields)
+    }
+    Ok(())
+}
+
 fn keep_first(mut held: Option[u64], secs: u64) noalloc {
     if held == None {
         held = Some(secs)
     }
 }
 
+fn apply_directive(
+    mut cc: CacheControl,
+    name_raw: Bytes,
+    has_val: bool,
+    val_raw: Bytes,
+    take val_owned: Option[String],
+    idx: u64,
+) -> Result[(), Error] {
+    let nlen = list.len(name_raw)
+    if nlen == 6 && eq_ascii_ci(name_raw, b"public") {
+        cc.is_public = true
+        return Ok(())
+    } else if nlen == 7 {
+        if eq_ascii_ci(name_raw, b"max-age") {
+            keep_first(mut cc.max_age, parse_opt_delta(has_val, val_raw, val_owned, idx)?)
+            return Ok(())
+        }
+        if eq_ascii_ci(name_raw, b"private") {
+            let whole = cc.is_private && list.len(cc.private_fields) == 0
+            cc.is_private = true
+            return apply_field_directive(
+                mut cc.private_fields,
+                whole,
+                has_val,
+                val_raw,
+                val_owned,
+                idx,
+            )
+        }
+    } else if nlen == 8 {
+        if eq_ascii_ci(name_raw, b"s-maxage") {
+            keep_first(mut cc.s_maxage, parse_opt_delta(has_val, val_raw, val_owned, idx)?)
+            return Ok(())
+        }
+        if eq_ascii_ci(name_raw, b"no-cache") {
+            let whole = cc.no_cache && list.len(cc.no_cache_fields) == 0
+            cc.no_cache = true
+            return apply_field_directive(
+                mut cc.no_cache_fields,
+                whole,
+                has_val,
+                val_raw,
+                val_owned,
+                idx,
+            )
+        }
+        if eq_ascii_ci(name_raw, b"no-store") {
+            cc.no_store = true
+            return Ok(())
+        }
+    } else if nlen == 9 {
+        if eq_ascii_ci(name_raw, b"max-stale") {
+            let repeated = cc.max_stale
+            cc.max_stale = true
+            if !repeated && has_val {
+                keep_first(
+                    mut cc.max_stale_secs,
+                    parse_opt_delta(has_val, val_raw, val_owned, idx)?,
+                )
+            }
+            return Ok(())
+        }
+        if eq_ascii_ci(name_raw, b"min-fresh") {
+            keep_first(mut cc.min_fresh, parse_opt_delta(has_val, val_raw, val_owned, idx)?)
+            return Ok(())
+        }
+        if eq_ascii_ci(name_raw, b"immutable") {
+            cc.immutable = true
+            return Ok(())
+        }
+    } else if nlen == 12 && eq_ascii_ci(name_raw, b"no-transform") {
+        cc.no_transform = true
+        return Ok(())
+    } else if nlen == 14 {
+        if eq_ascii_ci(name_raw, b"stale-if-error") {
+            keep_first(mut cc.stale_if_error, parse_opt_delta(has_val, val_raw, val_owned, idx)?)
+            return Ok(())
+        }
+        if eq_ascii_ci(name_raw, b"only-if-cached") {
+            cc.only_if_cached = true
+            return Ok(())
+        }
+    } else if nlen == 15 {
+        if eq_ascii_ci(name_raw, b"must-revalidate") {
+            cc.must_revalidate = true
+            return Ok(())
+        }
+        if eq_ascii_ci(name_raw, b"must-understand") {
+            cc.must_understand = true
+            return Ok(())
+        }
+    } else if nlen == 16 && eq_ascii_ci(name_raw, b"proxy-revalidate") {
+        cc.proxy_revalidate = true
+        return Ok(())
+    } else if nlen == 22 && eq_ascii_ci(name_raw, b"stale-while-revalidate") {
+        keep_first(
+            mut cc.stale_while_revalidate,
+            parse_opt_delta(has_val, val_raw, val_owned, idx)?,
+        )
+        return Ok(())
+    }
+    let ext_val = if !has_val {
+        None
+    } else {
+        match take val_owned {
+            Some(take s) => Some(take s),
+            None => {
+                let Some(v) = string.view_utf8(val_raw) else {
+                    return Error(Invalid(idx))
+                }
+                Some(string.from(v))
+            },
+        }
+    }
+    list.push(mut cc.extensions, Directive(name: lowercase_bytes(name_raw), value: take ext_val))
+    Ok(())
+}
+
 /// Parses a `Cache-Control` header value into a structured `CacheControl`.
 /// A repeated directive keeps its first number of seconds (RFC 9111 §4.2.1).
 /// `private` or `no-cache` without field names overrides one that lists them.
 pub fn parse(input: Bytes, max_directives: u64) -> Result[CacheControl, Error] {
-    let dirs = parse_directives(input, max_directives)?
+    let n = list.len(input)
+    let mut at: u64 = 0
+    let mut count: u64 = 0
     let mut cc = empty()
-    for i in 0u64 .. list.len(dirs) {
-        let name = string.from(dirs[i].name)
-        let val = match dirs[i].value {
-            Some(v) => Some(string.from(v)),
-            None => None,
+    let mut first_err: Option[Error] = None
+    while at < n {
+        at = skip_ows(input, at, n)
+        if at >= n {
+            break
         }
-        if name == "max-age" {
-            let Some(v) = val else {
-                return Error(InvalidDeltaSeconds(i))
-            }
-            keep_first(mut cc.max_age, parse_delta_seconds(v, i)?)
-        } else if name == "s-maxage" {
-            let Some(v) = val else {
-                return Error(InvalidDeltaSeconds(i))
-            }
-            keep_first(mut cc.s_maxage, parse_delta_seconds(v, i)?)
-        } else if name == "max-stale" {
-            let repeated = cc.max_stale
-            cc.max_stale = true
-            if repeated {
-                continue
-            }
-            if let Some(v) = val {
-                keep_first(mut cc.max_stale_secs, parse_delta_seconds(v, i)?)
-            }
-        } else if name == "min-fresh" {
-            let Some(v) = val else {
-                return Error(InvalidDeltaSeconds(i))
-            }
-            keep_first(mut cc.min_fresh, parse_delta_seconds(v, i)?)
-        } else if name == "stale-while-revalidate" {
-            let Some(v) = val else {
-                return Error(InvalidDeltaSeconds(i))
-            }
-            keep_first(mut cc.stale_while_revalidate, parse_delta_seconds(v, i)?)
-        } else if name == "stale-if-error" {
-            let Some(v) = val else {
-                return Error(InvalidDeltaSeconds(i))
-            }
-            keep_first(mut cc.stale_if_error, parse_delta_seconds(v, i)?)
-        } else if name == "public" {
-            cc.is_public = true
-        } else if name == "private" {
-            let whole = cc.is_private && list.len(cc.private_fields) == 0
-            cc.is_private = true
-            if let Some(v) = val {
-                append_field_list(mut cc.private_fields, v, i)?
-            }
-            if whole || val == None {
-                list.clear(mut cc.private_fields)
-            }
-        } else if name == "no-cache" {
-            let whole = cc.no_cache && list.len(cc.no_cache_fields) == 0
-            cc.no_cache = true
-            if let Some(v) = val {
-                append_field_list(mut cc.no_cache_fields, v, i)?
-            }
-            if whole || val == None {
-                list.clear(mut cc.no_cache_fields)
-            }
-        } else if name == "no-store" {
-            cc.no_store = true
-        } else if name == "no-transform" {
-            cc.no_transform = true
-        } else if name == "must-revalidate" {
-            cc.must_revalidate = true
-        } else if name == "proxy-revalidate" {
-            cc.proxy_revalidate = true
-        } else if name == "must-understand" {
-            cc.must_understand = true
-        } else if name == "only-if-cached" {
-            cc.only_if_cached = true
-        } else if name == "immutable" {
-            cc.immutable = true
-        } else {
-            list.push(mut cc.extensions, Directive(name: take name, value: take val))
+        if input[at] == b',' {
+            at += 1
+            continue
         }
+        if count == max_directives {
+            return Error(TooMany)
+        }
+        let name_start = at
+        while at < n && is_tchar(input[at]) {
+            at += 1
+        }
+        if at == name_start {
+            return Error(Invalid(name_start))
+        }
+        let name_end = at
+        let mut has_val = false
+        let mut val_start: u64 = 0
+        let mut val_end: u64 = 0
+        let mut val_owned: Option[String] = None
+        if at < n && input[at] == b'=' {
+            at += 1
+            if at >= n {
+                return Error(Invalid(at))
+            }
+            if input[at] == b'"' {
+                let quote_start = at
+                at += 1
+                let mut escaped = false
+                while at < n && input[at] != b'"' {
+                    let c = input[at]
+                    if c == b'\\' {
+                        escaped = true
+                        at += 1
+                        if at >= n || !is_quoted_pair_char(input[at]) {
+                            return Error(Invalid(at))
+                        }
+                    } else if !is_qdtext(c) {
+                        return Error(Invalid(at))
+                    }
+                    at += 1
+                }
+                if at >= n {
+                    return Error(Invalid(n))
+                }
+                let inner = list.slice(input, quote_start + 1, at)
+                if escaped {
+                    let unq = unquote(inner, quote_start)?
+                    val_owned = Some(take unq)
+                } else {
+                    if string.view_utf8(inner) == None {
+                        return Error(Invalid(quote_start))
+                    }
+                    val_start = quote_start + 1
+                    val_end = at
+                }
+                has_val = true
+                at += 1
+            } else {
+                let vs = at
+                while at < n && is_tchar(input[at]) {
+                    at += 1
+                }
+                if at == vs {
+                    return Error(Invalid(vs))
+                }
+                val_start = vs
+                val_end = at
+                has_val = true
+            }
+        }
+        at = skip_ows(input, at, n)
+        if at < n {
+            if input[at] != b',' {
+                return Error(Invalid(at))
+            }
+            at += 1
+        }
+        if first_err == None {
+            if let Error(
+                e,
+            ) = apply_directive(
+                mut cc,
+                list.slice(input, name_start, name_end),
+                has_val,
+                list.slice(input, val_start, val_end),
+                take val_owned,
+                count,
+            ) {
+                first_err = Some(e)
+            }
+        }
+        count += 1
+    }
+    if let Some(e) = first_err {
+        return Error(e)
     }
     Ok(take cc)
 }
 
-fn push_sep(mut out: String, started: bool) -> bool {
+fn push_sep_bytes(mut out: Bytes, started: bool) -> bool {
     if started {
-        string.push(mut out, ", ")
+        list.append(mut out, b", ")
     }
     true
 }
 
-fn push_u64_directive(mut out: String, started: bool, name: String, secs: u64) -> bool {
-    let s = push_sep(mut out, started)
-    string.push(mut out, name)
-    string.push_char(mut out, '=')
-    string.push_radix(mut out, secs, 10, 0, '0')
+fn push_u64_bytes(mut out: Bytes, started: bool, name: Bytes, secs: u64) -> bool {
+    let s = push_sep_bytes(mut out, started)
+    list.append(mut out, name)
+    let _ = list.push(mut out, b'=')
+    let mut digits: Inline[u8, 64] = [0; 64]
+    let start = int.radix_digits(secs, 10, mut digits)
+    list.reserve(mut out, 64 - start)
+    let _ = bytebuf.append_inline(mut out, digits, start, 64)
     s
 }
 
-fn push_quoted_or_token(mut out: String, text: String) -> Result[(), Error] {
+fn push_quoted_or_token_bytes(mut out: Bytes, text: String) -> Result[(), Error] {
     let value = string.as_bytes(text)
     if is_valid_token(value) {
-        string.push(mut out, text)
+        list.append(mut out, value)
         return Ok(())
     }
-    string.push_char(mut out, '"')
+    let _ = list.push(mut out, b'"')
     let mut start = 0u64
-    for i in 0u64 .. list.len(value) {
+    let n = list.len(value)
+    for i in 0u64 .. n {
         let b = value[i]
         if !is_quoted_pair_char(b) {
             return Error(Invalid(i))
         }
         if b == b'"' || b == b'\\' {
-            string.push(mut out, string.slice(text, start, i))
-            string.push_char(mut out, '\\')
+            list.append(mut out, list.slice(value, start, i))
+            let _ = list.push(mut out, b'\\')
             start = i
         }
     }
-    string.push(mut out, string.slice(text, start, list.len(value)))
-    string.push_char(mut out, '"')
+    list.append(mut out, list.slice(value, start, n))
+    let _ = list.push(mut out, b'"')
     Ok(())
 }
 
-fn push_field_directive(
-    mut out: String,
+fn push_field_directive_bytes(
+    mut out: Bytes,
     started: bool,
-    name: String,
+    name: Bytes,
     fields: List[String],
 ) -> Result[bool, Error] {
-    let s = push_sep(mut out, started)
-    string.push(mut out, name)
-    if list.len(fields) > 0 {
-        for i in 0u64 .. list.len(fields) {
+    let s = push_sep_bytes(mut out, started)
+    list.append(mut out, name)
+    let n = list.len(fields)
+    if n > 0 {
+        for i in 0u64 .. n {
             if !is_valid_token(string.as_bytes(fields[i])) {
                 return Error(Invalid(i))
             }
         }
-        string.push(mut out, "=\"")
-        string.join(mut out, fields, ", ")
-        string.push_char(mut out, '"')
+        list.append(mut out, b"=\"")
+        for i in 0u64 .. n {
+            if i > 0 {
+                list.append(mut out, b", ")
+            }
+            list.append(mut out, string.as_bytes(fields[i]))
+        }
+        let _ = list.push(mut out, b'"')
     }
     Ok(s)
 }
 
-/// Writes `cc` in canonical deterministic order into `out`.
-/// Validates field names, extension directive names, and rejects control chars
-/// in values (leaving `out` unchanged on error).
-pub fn write(mut out: Bytes, cc: CacheControl) -> Result[(), Error] {
-    let formatted = format(cc)?
-    list.append(mut out, string.as_bytes(formatted))
-    Ok(())
-}
-
-/// Formats `cc` as a canonical `Cache-Control` header string.
-pub fn format(cc: CacheControl) -> Result[String, Error] {
-    let mut tmp = string.with_capacity(96)
+fn write_body(mut out: Bytes, cc: CacheControl) -> Result[(), Error] {
     let mut started = false
     if cc.is_public {
-        started = push_sep(mut tmp, started)
-        string.push(mut tmp, "public")
+        started = push_sep_bytes(mut out, started)
+        list.append(mut out, b"public")
     }
     if cc.is_private {
-        started = push_field_directive(mut tmp, started, "private", cc.private_fields)?
+        started = push_field_directive_bytes(mut out, started, b"private", cc.private_fields)?
     }
     if cc.no_cache {
-        started = push_field_directive(mut tmp, started, "no-cache", cc.no_cache_fields)?
+        started = push_field_directive_bytes(mut out, started, b"no-cache", cc.no_cache_fields)?
     }
     if cc.no_store {
-        started = push_sep(mut tmp, started)
-        string.push(mut tmp, "no-store")
+        started = push_sep_bytes(mut out, started)
+        list.append(mut out, b"no-store")
     }
     if cc.no_transform {
-        started = push_sep(mut tmp, started)
-        string.push(mut tmp, "no-transform")
+        started = push_sep_bytes(mut out, started)
+        list.append(mut out, b"no-transform")
     }
     if cc.must_revalidate {
-        started = push_sep(mut tmp, started)
-        string.push(mut tmp, "must-revalidate")
+        started = push_sep_bytes(mut out, started)
+        list.append(mut out, b"must-revalidate")
     }
     if cc.proxy_revalidate {
-        started = push_sep(mut tmp, started)
-        string.push(mut tmp, "proxy-revalidate")
+        started = push_sep_bytes(mut out, started)
+        list.append(mut out, b"proxy-revalidate")
     }
     if cc.must_understand {
-        started = push_sep(mut tmp, started)
-        string.push(mut tmp, "must-understand")
+        started = push_sep_bytes(mut out, started)
+        list.append(mut out, b"must-understand")
     }
     if cc.only_if_cached {
-        started = push_sep(mut tmp, started)
-        string.push(mut tmp, "only-if-cached")
+        started = push_sep_bytes(mut out, started)
+        list.append(mut out, b"only-if-cached")
     }
     if let Some(secs) = cc.max_age {
-        started = push_u64_directive(mut tmp, started, "max-age", secs)
+        started = push_u64_bytes(mut out, started, b"max-age", secs)
     }
     if let Some(secs) = cc.s_maxage {
-        started = push_u64_directive(mut tmp, started, "s-maxage", secs)
+        started = push_u64_bytes(mut out, started, b"s-maxage", secs)
     }
     if cc.max_stale {
         match cc.max_stale_secs {
             Some(secs) => {
-                started = push_u64_directive(mut tmp, started, "max-stale", secs)
+                started = push_u64_bytes(mut out, started, b"max-stale", secs)
             },
             None => {
-                started = push_sep(mut tmp, started)
-                string.push(mut tmp, "max-stale")
+                started = push_sep_bytes(mut out, started)
+                list.append(mut out, b"max-stale")
             },
         }
     }
     if let Some(secs) = cc.min_fresh {
-        started = push_u64_directive(mut tmp, started, "min-fresh", secs)
+        started = push_u64_bytes(mut out, started, b"min-fresh", secs)
     }
     if let Some(secs) = cc.stale_while_revalidate {
-        started = push_u64_directive(mut tmp, started, "stale-while-revalidate", secs)
+        started = push_u64_bytes(mut out, started, b"stale-while-revalidate", secs)
     }
     if let Some(secs) = cc.stale_if_error {
-        started = push_u64_directive(mut tmp, started, "stale-if-error", secs)
+        started = push_u64_bytes(mut out, started, b"stale-if-error", secs)
     }
     if cc.immutable {
-        started = push_sep(mut tmp, started)
-        string.push(mut tmp, "immutable")
+        started = push_sep_bytes(mut out, started)
+        list.append(mut out, b"immutable")
     }
     for i in 0u64 .. list.len(cc.extensions) {
         let ext_name = string.as_bytes(cc.extensions[i].name)
         if !is_valid_token(ext_name) {
             return Error(Invalid(i))
         }
-        started = push_sep(mut tmp, started)
-        string.push(mut tmp, cc.extensions[i].name)
+        started = push_sep_bytes(mut out, started)
+        list.append(mut out, ext_name)
         if let Some(v) = cc.extensions[i].value {
-            string.push_char(mut tmp, '=')
-            push_quoted_or_token(mut tmp, v)?
+            let _ = list.push(mut out, b'=')
+            push_quoted_or_token_bytes(mut out, v)?
         }
     }
-    Ok(take tmp)
+    Ok(())
+}
+
+/// Writes `cc` in canonical deterministic order into `out`.
+/// Validates field names, extension directive names, and rejects control chars
+/// in values (leaving `out` unchanged on error).
+pub fn write(mut out: Bytes, cc: CacheControl) -> Result[(), Error] {
+    let start_len = list.len(out)
+    match write_body(mut out, cc) {
+        Ok(()) => Ok(()),
+        Error(e) => {
+            list.truncate(mut out, start_len)
+            Error(e)
+        },
+    }
+}
+
+/// Formats `cc` as a canonical `Cache-Control` header string.
+pub fn format(cc: CacheControl) -> Result[String, Error] {
+    let mut tmp: Bytes = list.with_capacity(96)
+    write_body(mut tmp, cc)?
+    match string.from_utf8(take tmp) {
+        Ok(take s) => Ok(take s),
+        Error(_) => Error(Invalid(0)),
+    }
 }

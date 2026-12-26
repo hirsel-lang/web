@@ -1242,3 +1242,28 @@ pub fn cookie_differential_parity_with_std_http_cookie() -> Result[(), String] {
     }
     Ok(())
 }
+
+@test
+pub fn jar_store_utf8_validation_precedes_storage_policy() -> Result[(), String] {
+    let cases: List[
+        (String, bool, Bytes, u64),
+    ] = [
+        ("example.com", false, b"__Host-a=\xff; Path=/", 9),
+        ("example.com", false, b"a=\xff; Secure", 2),
+        ("example.com", true, b"a=\xff; Domain=other.com", 2),
+        ("", true, b"\xff=v", 0),
+        ("example.com", true, b"a=\xff; Domain=\xfe", 2),
+        ("example.com", false, b"a=1; Domain=\xfe; Secure", 12),
+    ]
+    let mut j = cookie.jar()
+    for (host, is_secure, wire, want_pos) in cases {
+        match cookie.jar_store(mut j, host, "/", is_secure, 1700000000, wire) {
+            Error(Invalid(pos)) if pos == want_pos => {},
+            _ => return Error("jar_store UTF-8 precedence mismatch"),
+        }
+    }
+    if cookie.jar_len(j) != 0 {
+        return Error("rejected non-UTF-8 cookies must not mutate jar")
+    }
+    Ok(())
+}
