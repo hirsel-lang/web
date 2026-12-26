@@ -1,14 +1,8 @@
 //! RFC 6265 and RFC 6265bis HTTP Cookie and Set-Cookie parsing, serialization,
-//! prefix validation, and pure deterministic CookieJar matching.
-//!
-//! Zero-authority, pure Hirsel implementation with strict control-character and
-//! delimiter rejection, `__Host-` / `__Secure-` prefix rules, `Partitioned`
-//! (CHIPS) validation, and RFC 6265 §5.1–§5.4 domain/path/secure/time matching.
+//! prefix validation, and pure deterministic CookieJar matching, layered on
+//! `std.http_cookie`.
 
-pub type Span: key {
-    start: u64,
-    end: u64,
-}
+pub type Span = std.http1.Span
 
 pub type PrefixRule: key =
     HostRequiresSecure
@@ -19,12 +13,9 @@ pub type PrefixRule: key =
 
 pub type Error: key = Invalid(u64) | TooMany | InvalidControl(u64) | PrefixViolation(PrefixRule)
 
-pub type Pair: key {
-    name: Span,
-    value: Span,
-}
+pub type Pair = std.http_cookie.Pair
 
-pub type SameSite: key = Lax | Strict | SameSiteNone
+pub type SameSite = std.http_cookie.SameSite
 
 pub type SetCookie {
     name: Span,
@@ -53,9 +44,7 @@ pub type Cookie: send {
 }
 
 /// Delimiter state for a Cookie request field. The first pair omits `; `.
-pub opaque type CookieWriter {
-    started: bool,
-}
+pub type CookieWriter = std.http_cookie.CookieWriter
 
 type StoredCookie: send {
     name: String,
@@ -78,35 +67,19 @@ pub opaque type CookieJar: send {
     next_seq: u64,
 }
 
-const DATE_BYTES: u64 = 29
-
 fn mk_span(start: u64, end: u64) -> Span noalloc {
-    Span(start: start, end: end)
+    std.http1.Span(start: start, end: end)
 }
 
 fn span_len(s: Span) -> u64 noalloc {
     s.end - s.start
 }
 
-/// RFC 9110 §5.6.2 HTTP tchar.
-fn is_tchar(b: u8) -> bool noalloc {
-    int.is_ascii_alpha(b)
-        || int.is_ascii_digit(b)
-        || b == b'!'
-        || b == b'#'
-        || b == b'$'
-        || b == b'%'
-        || b == b'&'
-        || b == b'\''
-        || b == b'*'
-        || b == b'+'
-        || b == b'-'
-        || b == b'.'
-        || b == b'^'
-        || b == b'_'
-        || b == b'`'
-        || b == b'|'
-        || b == b'~'
+fn map_std_error(take e: std.http_cookie.Error) -> Error noalloc {
+    match e {
+        Invalid(i) => Invalid(i),
+        TooMany => TooMany,
+    }
 }
 
 /// RFC 6265bis §5.2 CTL exclusion: %x00-08 / %x0A-1F / %x7F (HTAB 0x09 allowed).
@@ -123,47 +96,6 @@ fn check_no_ctl(data: Bytes) -> Result[(), Error] noalloc {
     Ok(())
 }
 
-/// RFC 6265 §4.1.1 cookie-octet:
-/// %x21 / %x23-2B / %x2D-3A / %x3C-5B / %x5D-7E
-/// Excludes CTLs, whitespace, DQUOTE (0x22), comma (0x2C), semicolon (0x3B), backslash (0x5C).
-fn cookie_octet(b: u8) -> bool noalloc {
-    b == 33
-        || (b >= 35 && b <= 43)
-        || (b >= 45 && b <= 58)
-        || (b >= 60 && b <= 91)
-        || (b >= 93 && b <= 126)
-}
-
-fn valid_name(data: Bytes, s: Span) -> bool noalloc {
-    if s.end <= s.start {
-        return false
-    }
-    for i in s.start .. s.end {
-        if !is_tchar(data[i]) {
-            return false
-        }
-    }
-    true
-}
-
-fn valid_value(data: Bytes, s: Span) -> bool noalloc {
-    let mut start = s.start
-    let mut end = s.end
-    if end - start >= 2 && data[start] == b'"' {
-        if data[end - 1] != b'"' {
-            return false
-        }
-        start += 1
-        end -= 1
-    }
-    for i in start .. end {
-        if !cookie_octet(data[i]) {
-            return false
-        }
-    }
-    true
-}
-
 fn trim_wsp(data: Bytes, start: u64, end: u64) -> Span noalloc {
     let mut lo = start
     let mut hi = end
@@ -174,25 +106,6 @@ fn trim_wsp(data: Bytes, start: u64, end: u64) -> Span noalloc {
         hi -= 1
     }
     mk_span(lo, hi)
-}
-
-fn pair_at(data: Bytes, piece: Span, trim_name: bool) -> Result[Pair, Error] noalloc {
-    let Some(eq) = list.find_byte(data, piece.start, piece.end, b'=') else {
-        return Error(Invalid(piece.start))
-    }
-    let name = if trim_name {
-        trim_wsp(data, piece.start, eq)
-    } else {
-        mk_span(piece.start, eq)
-    }
-    let value = trim_wsp(data, eq + 1, piece.end)
-    if !valid_name(data, name) {
-        return Error(Invalid(name.start))
-    }
-    if !valid_value(data, value) {
-        return Error(Invalid(value.start))
-    }
-    Ok(Pair(name: name, value: value))
 }
 
 fn next_piece(data: Bytes, at: u64) -> (Span, u64) noalloc {
@@ -214,32 +127,7 @@ fn next_piece(data: Bytes, at: u64) -> (Span, u64) noalloc {
 /// surrounding quotes. Rejects control characters and invalid tokens/octets.
 pub fn parse_cookie(mut out: List[Pair], data: Bytes, max_pairs: u64) -> Result[(), Error] {
     check_no_ctl(data)?
-    let mut count: u64 = 0
-    let mut at: u64 = 0
-    let n = list.len(data)
-    while at < n {
-        let (piece, next) = next_piece(data, at)
-        if span_len(piece) != 0 {
-            let _ = pair_at(data, piece, false)?
-            if count == max_pairs {
-                return Error(TooMany)
-            }
-            count += 1
-        }
-        at = next
-    }
-    if count > list.capacity(out) {
-        list.reserve(mut out, count - list.len(out))
-    }
-    list.clear(mut out)
-    at = 0
-    while at < n {
-        let (piece, next) = next_piece(data, at)
-        if span_len(piece) != 0 {
-            let _ = list.push(mut out, pair_at(data, piece, false)?)
-        }
-        at = next
-    }
+    std.http_cookie.parse_cookie(mut out, data, max_pairs) ?=> map_std_error
     Ok(())
 }
 
@@ -268,7 +156,7 @@ fn starts_with_ascii_ci(data: Bytes, prefix: Bytes) -> bool noalloc {
     true
 }
 
-fn parse_max_age(data: Bytes, s: Span) -> Option[i64] noalloc {
+fn parse_max_age_saturating(data: Bytes, s: Span) -> Option[i64] noalloc {
     let mut at = s.start
     let negative = at < s.end && data[at] == b'-'
     if negative {
@@ -302,8 +190,6 @@ fn parse_max_age(data: Bytes, s: Span) -> Option[i64] noalloc {
                 )
             }
         },
-        // RFC 6265 §5.2.2: valid all-digit delta-seconds exceeding i64 range
-        // saturates to the representable boundary rather than being discarded.
         Error(_) => {
             if negative {
                 Some(-9223372036854775808)
@@ -314,228 +200,37 @@ fn parse_max_age(data: Bytes, s: Span) -> Option[i64] noalloc {
     }
 }
 
-fn valid_domain(data: Bytes, s: Span) -> bool noalloc {
-    let mut label_len: u64 = 0
-    let mut ends_in_hyphen = false
-    for i in s.start .. s.end {
-        let b = data[i]
-        if b == b'.' {
-            if label_len == 0 || ends_in_hyphen {
-                return false
-            }
-            label_len = 0
-        } else {
-            if label_len == 63
-                || !(
-                    int.is_ascii_alpha(b) || int.is_ascii_digit(b) || (b == b'-' && label_len != 0)
-                ) {
-                return false
-            }
-            label_len += 1
-        }
-        ends_in_hyphen = b == b'-'
-    }
-    label_len != 0 && !ends_in_hyphen
+fn shift_span(s: Span, offset: u64) -> Span noalloc {
+    mk_span(s.start + offset, s.end + offset)
 }
 
-fn valid_path(data: Bytes, s: Span) -> bool noalloc {
-    if span_len(s) == 0 || data[s.start] != b'/' {
-        return false
-    }
-    for i in s.start .. s.end {
-        let b = data[i]
-        if b < 32 || b > 126 || b == b';' {
-            return false
-        }
-    }
-    true
-}
-
-fn date_delimiter(b: u8) -> bool noalloc {
-    b == 9
-        || (b >= 32 && b <= 47)
-        || (b >= 59 && b <= 64)
-        || (b >= 91 && b <= 96)
-        || (b >= 123 && b <= 126)
-}
-
-fn date_number(data: Bytes, token: Span, min: u64, max: u64) -> Option[u16] noalloc {
-    let mut end = token.start
-    while end < token.end && int.is_ascii_digit(data[end]) {
-        end += 1
-    }
-    let digits = end - token.start
-    if digits < min || digits > max {
-        return None
-    }
-    match int.parse_decimal_span(data, token.start, end, 9999) {
-        Ok(n) => Some(int.narrow(n)),
-        Error(_) => None,
+fn shift_opt_span(s: Option[Span], offset: u64) -> Option[Span] noalloc {
+    match s {
+        Some(v) => Some(shift_span(v, offset)),
+        None => None,
     }
 }
 
-fn date_clock(data: Bytes, token: Span) -> Option[(u8, u8, u8)] noalloc {
-    let Some(a) = list.find_byte(data, token.start, token.end, b':') else {
-        return None
-    }
-    let Some(b) = list.find_byte(data, a + 1, token.end, b':') else {
-        return None
-    }
-    let h = mk_span(token.start, a)
-    let m = mk_span(a + 1, b)
-    if span_len(h) == 0 || span_len(h) > 2 || span_len(m) == 0 || span_len(m) > 2 {
-        return None
-    }
-    let Some(hour) = date_number(data, h, span_len(h), span_len(h)) else {
-        return None
-    }
-    let Some(minute) = date_number(data, m, span_len(m), span_len(m)) else {
-        return None
-    }
-    let Some(second) = date_number(data, mk_span(b + 1, token.end), 1, 2) else {
-        return None
-    }
-    Some((int.narrow(hour), int.narrow(minute), int.narrow(second)))
-}
-
-const MONTHS: String = "JanFebMarAprMayJunJulAugSepOctNovDec"
-
-fn date_month(data: Bytes, token: Span) -> Option[u8] noalloc {
-    if span_len(token) < 3 {
-        return None
-    }
-    let prefix = mk_span(token.start, token.start + 3)
-    for i in 0u64 .. 12 {
-        if eq_ascii_span(data, prefix, string.as_bytes(string.slice(MONTHS, i * 3, i * 3 + 3))) {
-            return Some(int.narrow(i + 1))
-        }
-    }
-    None
-}
-
-// RFC 6265 §5.1.1 cookie-date parser.
-fn cookie_date(data: Bytes, field: Span) -> Option[std.time.Timestamp] noalloc {
-    let mut clock: Option[(u8, u8, u8)] = None
-    let mut day: Option[u16] = None
-    let mut month: Option[u8] = None
-    let mut year: Option[u16] = None
-    let mut at = field.start
-    while at < field.end {
-        if date_delimiter(data[at]) {
-            at += 1
-            continue
-        }
-        let start = at
-        while at < field.end && !date_delimiter(data[at]) {
-            at += 1
-        }
-        let token = mk_span(start, at)
-        if clock == None {
-            if let Some(t) = date_clock(data, token) {
-                clock = Some(t)
-                continue
-            }
-        }
-        if day == None {
-            if let Some(d) = date_number(data, token, 1, 2) {
-                day = Some(d)
-                continue
-            }
-        }
-        if month == None {
-            if let Some(m) = date_month(data, token) {
-                month = Some(m)
-                continue
-            }
-        }
-        if year == None {
-            year = date_number(data, token, 2, 4)
-        }
-    }
-    let Some((h, m, s)) = clock else {
-        return None
-    }
-    let Some(d) = day else {
-        return None
-    }
-    let Some(mon) = month else {
-        return None
-    }
-    let Some(y) = year else {
-        return None
-    }
-    let full_year = if y < 70 {
-        2000 + y
-    } else if y < 100 {
-        1900 + y
-    } else {
-        y
-    }
-    if full_year < 1601 {
-        return None
-    }
-    let Some(date) = std.time.date(full_year, mon, int.narrow(d)) else {
-        return None
-    }
-    let Some(civil) = std.time.at(date, h, m, s, 0) else {
-        return None
-    }
-    std.time.timestamp(civil, 0)
-}
-
-/// Parses one `Set-Cookie` response field. Rejects control characters and
-/// malformed name/value pairs. Recognized attributes are case-insensitive;
-/// unknown attributes and malformed expiry or Max-Age values are ignored.
-pub fn parse_set_cookie(data: Bytes) -> Result[SetCookie, Error] noalloc {
-    set_cookie(data, false)
-}
-
-// A user agent (RFC 6265 §5.2) takes any name before the first `=` and the trimmed rest as
-// the value; only a server-side parse holds them to the §4.1.1 token and cookie-octet grammar.
-fn set_cookie(data: Bytes, agent: bool) -> Result[SetCookie, Error] noalloc {
-    check_no_ctl(data)?
+fn apply_overlay_attrs(
+    data: Bytes,
+    from: u64,
+    mut max_age: Option[i64],
+    mut domain: Option[Span],
+    mut partitioned: bool,
+) noalloc {
     let n = list.len(data)
-    let (first, first_next) = next_piece(data, 0)
-    let pair = if agent {
-        let Some(eq) = list.find_byte(data, first.start, first.end, b'=') else {
-            return Error(Invalid(first.start))
-        }
-        let name = trim_wsp(data, first.start, eq)
-        if span_len(name) == 0 {
-            return Error(Invalid(first.start))
-        }
-        Pair(name: name, value: trim_wsp(data, eq + 1, first.end))
-    } else {
-        pair_at(data, first, true)?
-    }
-    let mut result = SetCookie(
-        name: pair.name,
-        value: pair.value,
-        expires: None,
-        max_age: None,
-        domain: None,
-        path: None,
-        secure: false,
-        http_only: false,
-        same_site: None,
-        partitioned: false,
-    )
-    let mut at = first_next
+    let mut at = from
     while at < n {
         let (av, next) = next_piece(data, at)
         let (an, aval) = match list.find_byte(data, av.start, av.end, b'=') {
             Some(pos) => (trim_wsp(data, av.start, pos), trim_wsp(data, pos + 1, av.end)),
             None => (av, mk_span(av.end, av.end)),
         }
-        if eq_ascii_span(data, an, string.as_bytes("expires")) {
-            if let Some(stamp) = cookie_date(data, aval) {
-                result.expires = Some(stamp)
+        if eq_ascii_span(data, an, b"max-age") {
+            if let Some(seconds) = parse_max_age_saturating(data, aval) {
+                max_age = Some(seconds)
             }
-        } else if eq_ascii_span(data, an, string.as_bytes("max-age")) {
-            if let Some(seconds) = parse_max_age(data, aval) {
-                result.max_age = Some(seconds)
-            }
-        } else if eq_ascii_span(data, an, string.as_bytes("domain")) {
+        } else if eq_ascii_span(data, an, b"domain") {
             if span_len(aval) != 0 {
                 let start = if data[aval.start] == b'.' {
                     aval.start + 1
@@ -543,33 +238,119 @@ fn set_cookie(data: Bytes, agent: bool) -> Result[SetCookie, Error] noalloc {
                     aval.start
                 }
                 if start < aval.end {
-                    result.domain = Some(mk_span(start, aval.end))
+                    domain = Some(mk_span(start, aval.end))
                 }
             }
-        } else if eq_ascii_span(data, an, string.as_bytes("path")) {
-            result.path = if span_len(aval) != 0 && data[aval.start] == b'/' {
-                Some(aval)
-            } else {
-                None
-            }
-        } else if eq_ascii_span(data, an, string.as_bytes("secure")) {
-            result.secure = true
-        } else if eq_ascii_span(data, an, string.as_bytes("httponly")) {
-            result.http_only = true
-        } else if eq_ascii_span(data, an, string.as_bytes("partitioned")) {
-            result.partitioned = true
-        } else if eq_ascii_span(data, an, string.as_bytes("samesite")) {
-            if eq_ascii_span(data, aval, string.as_bytes("lax")) {
-                result.same_site = Some(Lax)
-            } else if eq_ascii_span(data, aval, string.as_bytes("strict")) {
-                result.same_site = Some(Strict)
-            } else if eq_ascii_span(data, aval, string.as_bytes("none")) {
-                result.same_site = Some(SameSiteNone)
-            }
+        } else if eq_ascii_span(data, an, b"partitioned") {
+            partitioned = true
         }
         at = next
     }
-    Ok(result)
+}
+
+/// Parses one `Set-Cookie` response field. Rejects control characters and
+/// malformed name/value pairs. Recognized attributes are case-insensitive;
+/// unknown attributes and malformed expiry or Max-Age values are ignored.
+pub fn parse_set_cookie(data: Bytes) -> Result[SetCookie, Error] noalloc {
+    check_no_ctl(data)?
+    let n = list.len(data)
+    let (first, first_next) = next_piece(data, 0)
+    let first_bytes = list.slice(data, first.start, first.end)
+    let has_reserved_prefix = starts_with_ascii_ci(first_bytes, b"__host-")
+        || starts_with_ascii_ci(first_bytes, b"__secure-")
+    let prefix_skip = if has_reserved_prefix {
+        first.start + 2
+    } else {
+        0
+    }
+    let base = match std.http_cookie.parse_set_cookie(list.slice(data, prefix_skip, n)) {
+        Ok(sc) => sc,
+        Error(Invalid(i)) => {
+            let pos = if prefix_skip != 0 && i == 0 {
+                first.start
+            } else {
+                i + prefix_skip
+            }
+            return Error(Invalid(pos))
+        },
+        Error(TooMany) => return Error(TooMany),
+    }
+    let name = if prefix_skip != 0 {
+        mk_span(first.start, base.name.end + prefix_skip)
+    } else {
+        base.name
+    }
+    let value = shift_span(base.value, prefix_skip)
+    let path = shift_opt_span(base.path, prefix_skip)
+    let mut max_age: Option[i64] = None
+    let mut domain: Option[Span] = None
+    let mut partitioned = false
+    apply_overlay_attrs(data, first_next, mut max_age, mut domain, mut partitioned)
+    Ok(SetCookie(
+        name: name,
+        value: value,
+        expires: base.expires,
+        max_age: max_age,
+        domain: domain,
+        path: path,
+        secure: base.secure,
+        http_only: base.http_only,
+        same_site: base.same_site,
+        partitioned: partitioned,
+    ))
+}
+
+fn parse_set_cookie_agent(data: Bytes) -> Result[SetCookie, Error] {
+    check_no_ctl(data)?
+    let n = list.len(data)
+    let (first, first_next) = next_piece(data, 0)
+    let Some(eq) = list.find_byte(data, first.start, first.end, b'=') else {
+        return Error(Invalid(first.start))
+    }
+    let name = trim_wsp(data, first.start, eq)
+    if span_len(name) == 0 {
+        return Error(Invalid(first.start))
+    }
+    let value = trim_wsp(data, eq + 1, first.end)
+    if first_next >= n {
+        return Ok(SetCookie(
+            name: name,
+            value: value,
+            expires: None,
+            max_age: None,
+            domain: None,
+            path: None,
+            secure: false,
+            http_only: false,
+            same_site: None,
+            partitioned: false,
+        ))
+    }
+    let attr_len = n - first_next
+    let mut attr_wire: Bytes = list.with_capacity(4 + attr_len)
+    list.append(mut attr_wire, b"a=b;")
+    list.append(mut attr_wire, list.slice(data, first_next, n))
+    let base = result.unwrap(std.http_cookie.parse_set_cookie(attr_wire))
+    let path = match base.path {
+        Some(p) => Some(mk_span(p.start - 4 + first_next, p.end - 4 + first_next)),
+        None => None,
+    }
+    let mut max_age: Option[i64] = None
+    let mut domain: Option[Span] = None
+    let mut partitioned = false
+    apply_overlay_attrs(data, first_next, mut max_age, mut domain, mut partitioned)
+    Ok(SetCookie(
+        name: name,
+        value: value,
+        expires: base.expires,
+        max_age: max_age,
+        domain: domain,
+        path: path,
+        secure: base.secure,
+        http_only: base.http_only,
+        same_site: base.same_site,
+        partitioned: partitioned,
+    ))
 }
 
 fn span_to_string(data: Bytes, s: Span) -> Result[String, Error] {
@@ -585,13 +366,7 @@ fn ascii_lowercase(s: String) -> String {
     take out
 }
 
-/// Parses a `Set-Cookie` field into an owned `Cookie` value.
-pub fn parse_set_cookie_owned(data: Bytes) -> Result[Cookie, Error] {
-    owned_set_cookie(data, false)
-}
-
-fn owned_set_cookie(data: Bytes, agent: bool) -> Result[Cookie, Error] {
-    let sc = set_cookie(data, agent)?
+fn set_cookie_to_owned(data: Bytes, sc: SetCookie) -> Result[Cookie, Error] {
     let name = span_to_string(data, sc.name)?
     let value = span_to_string(data, sc.value)?
     let domain = match sc.domain {
@@ -620,6 +395,12 @@ fn owned_set_cookie(data: Bytes, agent: bool) -> Result[Cookie, Error] {
     ))
 }
 
+/// Parses a `Set-Cookie` field into an owned `Cookie` value.
+pub fn parse_set_cookie_owned(data: Bytes) -> Result[Cookie, Error] {
+    let sc = parse_set_cookie(data)?
+    set_cookie_to_owned(data, sc)
+}
+
 /// Constructs an owned `Cookie` with default (unset) attributes.
 pub fn new_cookie(name: String, value: String) -> Cookie {
     Cookie(
@@ -643,7 +424,7 @@ fn validate_prefixes_flags(
     secure: bool,
     partitioned: bool,
 ) -> Result[(), Error] noalloc {
-    if starts_with_ascii_ci(name, string.as_bytes("__host-")) {
+    if starts_with_ascii_ci(name, b"__host-") {
         if !secure {
             return Error(PrefixViolation(HostRequiresSecure))
         }
@@ -653,7 +434,7 @@ fn validate_prefixes_flags(
         if !path_is_root {
             return Error(PrefixViolation(HostRequiresRootPath))
         }
-    } else if starts_with_ascii_ci(name, string.as_bytes("__secure-")) {
+    } else if starts_with_ascii_ci(name, b"__secure-") {
         if !secure {
             return Error(PrefixViolation(SecureRequiresSecure))
         }
@@ -674,7 +455,7 @@ pub fn validate_prefixes(
     partitioned: bool,
 ) -> Result[(), Error] noalloc {
     let path_is_root = match path {
-        Some(p) => p == string.as_bytes("/"),
+        Some(p) => p == b"/",
         None => false,
     }
     validate_prefixes_flags(name, domain != None, path_is_root, secure, partitioned)
@@ -684,7 +465,7 @@ pub fn validate_prefixes(
 pub fn validate_set_cookie(data: Bytes, c: SetCookie) -> Result[(), Error] noalloc {
     let name = list.slice(data, c.name.start, c.name.end)
     let path_is_root = match c.path {
-        Some(p) => list.slice(data, p.start, p.end) == string.as_bytes("/"),
+        Some(p) => list.slice(data, p.start, p.end) == b"/",
         None => false,
     }
     validate_prefixes_flags(name, c.domain != None, path_is_root, c.secure, c.partitioned)
@@ -707,19 +488,7 @@ pub fn validate_cookie(c: Cookie) -> Result[(), Error] noalloc {
 
 /// Fresh `Cookie` request header writer state.
 pub fn cookie_writer() -> CookieWriter noalloc {
-    CookieWriter(started: false)
-}
-
-fn validate_pair(name: Bytes, value: Bytes) -> Result[(), Error] noalloc {
-    check_no_ctl(name)?
-    check_no_ctl(value)?
-    if !valid_name(name, mk_span(0, list.len(name))) {
-        return Error(Invalid(0))
-    }
-    if !valid_value(value, mk_span(0, list.len(value))) {
-        return Error(Invalid(0))
-    }
-    Ok(())
+    std.http_cookie.cookie_writer()
 }
 
 /// Appends `name=value` to a `Cookie` request header field, preceded by `; `
@@ -730,44 +499,16 @@ pub fn write_cookie_pair(
     name: Bytes,
     value: Bytes,
 ) -> Result[(), Error] {
-    validate_pair(name, value)?
-    let delimiters: u64 = if w.started {
-        3
-    } else {
-        1
-    }
-    list.reserve(mut out, list.len(name) + list.len(value) + delimiters)
-    if w.started {
-        let _ = list.push(mut out, b';')
-        let _ = list.push(mut out, b' ')
-    }
-    list.append(mut out, name)
-    let _ = list.push(mut out, b'=')
-    list.append(mut out, value)
-    w.started = true
-    Ok(())
-}
-
-fn check_domain(v: Bytes) -> Result[(), Error] noalloc {
-    check_no_ctl(v)?
-    if !valid_domain(v, mk_span(0, list.len(v))) {
-        return Error(Invalid(0))
-    }
-    Ok(())
-}
-
-fn check_path(v: Bytes) -> Result[(), Error] noalloc {
-    check_no_ctl(v)?
-    if !valid_path(v, mk_span(0, list.len(v))) {
-        return Error(Invalid(0))
-    }
+    check_no_ctl(name)?
+    check_no_ctl(value)?
+    std.http_cookie.write_cookie_pair(mut w, mut out, name, value) ?=> map_std_error
     Ok(())
 }
 
 fn check_expiry(
     max_age: Option[i64],
     expires: Option[std.time.Timestamp],
-) -> Result[Option[std.time.Civil], Error] noalloc {
+) -> Result[(), Error] noalloc {
     if let Some(seconds) = max_age {
         if seconds < 0 {
             return Error(Invalid(0))
@@ -780,22 +521,8 @@ fn check_expiry(
         if std.time.year(std.time.date_of(c)) < 1601 {
             return Error(Invalid(0))
         }
-        return Ok(Some(c))
     }
-    Ok(None)
-}
-
-fn site_text(site: SameSite) -> String noalloc {
-    match site {
-        Lax => "Lax",
-        Strict => "Strict",
-        SameSiteNone => "None",
-    }
-}
-
-fn append_attr(mut out: Bytes, name: String) {
-    list.append(mut out, string.as_bytes("; "))
-    list.append(mut out, string.as_bytes(name))
+    Ok(())
 }
 
 /// Serializes one `Set-Cookie` field in the RFC 6265 / 6265bis profile.
@@ -815,182 +542,103 @@ pub fn write_set_cookie(
     same_site: Option[SameSite],
     partitioned: bool,
 ) -> Result[(), Error] {
-    validate_pair(name, value)?
+    check_no_ctl(name)?
+    check_no_ctl(value)?
     if let Some(v) = domain {
-        check_domain(v)?
+        check_no_ctl(v)?
     }
     if let Some(v) = path {
-        check_path(v)?
+        check_no_ctl(v)?
     }
-    let _ = check_expiry(max_age, expires)?
-    validate_prefixes(name, domain, path, secure, partitioned)?
-    let mut size = list.len(name) + 1 + list.len(value)
-    if secure {
-        size += 8
+    check_expiry(max_age, expires)?
+    if let Error(err) = validate_prefixes(name, domain, path, secure, partitioned) {
+        let mut probe: Bytes = list.new()
+        let mut w = std.http_cookie.cookie_writer()
+        std.http_cookie.write_cookie_pair(mut w, mut probe, name, value) ?=> map_std_error
+        list.clear(mut probe)
+        std.http_cookie.write_set_cookie(
+            mut probe,
+            b"k",
+            b"v",
+            domain,
+            path,
+            None,
+            max_age,
+            false,
+            false,
+            None,
+        )
+            ?=> map_std_error
+        return Error(err)
     }
-    if http_only {
-        size += 10
-    }
+    std.http_cookie.write_set_cookie(
+        mut out,
+        name,
+        value,
+        domain,
+        path,
+        expires,
+        max_age,
+        secure,
+        http_only,
+        same_site,
+    )
+        ?=> map_std_error
     if partitioned {
-        size += 13
-    }
-    if let Some(v) = domain {
-        size += 9 + list.len(v)
-    }
-    if let Some(v) = path {
-        size += 7 + list.len(v)
-    }
-    if expires != None {
-        size += 10 + DATE_BYTES
-    }
-    let mut digits: Inline[u8, 64] = [0; 64]
-    let mut age_start: u64 = 64
-    if let Some(v) = max_age {
-        let age: u64 = int.narrow(v)
-        age_start = int.radix_digits(age, 10, mut digits)
-        size += 10 + 64 - age_start
-    }
-    if let Some(site) = same_site {
-        size += 11 + string.byte_len(site_text(site))
-    }
-    list.reserve(mut out, size)
-    list.append(mut out, name)
-    let _ = list.push(mut out, b'=')
-    list.append(mut out, value)
-    if let Some(stamp) = expires {
-        append_attr(mut out, "Expires=")
-        std.http_date.push(mut out, stamp)
-    }
-    if max_age != None {
-        append_attr(mut out, "Max-Age=")
-        for i in age_start .. 64 {
-            let _ = list.push(mut out, digits[i])
-        }
-    }
-    if let Some(v) = domain {
-        append_attr(mut out, "Domain=")
-        list.append(mut out, v)
-    }
-    if let Some(v) = path {
-        append_attr(mut out, "Path=")
-        list.append(mut out, v)
-    }
-    if secure {
-        append_attr(mut out, "Secure")
-    }
-    if http_only {
-        append_attr(mut out, "HttpOnly")
-    }
-    if let Some(site) = same_site {
-        append_attr(mut out, "SameSite=")
-        list.append(mut out, string.as_bytes(site_text(site)))
-    }
-    if partitioned {
-        append_attr(mut out, "Partitioned")
+        list.append(mut out, b"; Partitioned")
     }
     Ok(())
 }
 
-fn push_expiry(mut out: String, civil: std.time.Civil) {
-    let date = std.time.date_of(civil)
-    string.push(
-        mut out,
-        match std.time.weekday(date) {
-            Monday => "Mon, ",
-            Tuesday => "Tue, ",
-            Wednesday => "Wed, ",
-            Thursday => "Thu, ",
-            Friday => "Fri, ",
-            Saturday => "Sat, ",
-            Sunday => "Sun, ",
-        },
-    )
-    string.push_radix(mut out, int.widen(std.time.day(date)), 10, 2, '0')
-    string.push_char(mut out, ' ')
-    let start: u64 = (int.widen(std.time.month(date)) - 1) * 3
-    string.push(mut out, string.slice(MONTHS, start, start + 3))
-    string.push_char(mut out, ' ')
-    string.push_radix(mut out, int.widen(std.time.year(date)), 10, 4, '0')
-    string.push_char(mut out, ' ')
-    string.push_radix(mut out, int.widen(std.time.hour(civil)), 10, 2, '0')
-    string.push_char(mut out, ':')
-    string.push_radix(mut out, int.widen(std.time.minute(civil)), 10, 2, '0')
-    string.push_char(mut out, ':')
-    string.push_radix(mut out, int.widen(std.time.second(civil)), 10, 2, '0')
-    string.push(mut out, " GMT")
-}
-
 /// Formats an owned `Cookie` into a `Set-Cookie` header string.
 pub fn format_cookie(c: Cookie) -> Result[String, Error] {
-    let name = string.as_bytes(c.name)
-    validate_pair(name, string.as_bytes(c.value))?
-    let mut size = list.len(name) + 1 + string.byte_len(c.value)
-    if let Some(domain) = c.domain {
-        check_domain(string.as_bytes(domain))?
-        size += 9 + string.byte_len(domain)
+    let mut out: Bytes = list.new()
+    let domain = match c.domain {
+        Some(d) => Some(clone(string.as_bytes(d))),
+        None => None,
     }
-    if let Some(path) = c.path {
-        check_path(string.as_bytes(path))?
-        size += 7 + string.byte_len(path)
+    let path = match c.path {
+        Some(p) => Some(clone(string.as_bytes(p))),
+        None => None,
     }
-    let expiry = check_expiry(c.max_age, c.expires)?
-    let root = match c.path {
-        Some(path) => path == "/",
-        None => false,
+    write_set_cookie(
+        mut out,
+        string.as_bytes(c.name),
+        string.as_bytes(c.value),
+        domain,
+        path,
+        c.expires,
+        c.max_age,
+        c.secure,
+        c.http_only,
+        c.same_site,
+        c.partitioned,
+    )?
+    Ok(result.unwrap(string.from_utf8(take out)))
+}
+
+fn valid_jar_domain(data: Bytes) -> bool noalloc {
+    let mut label_len: u64 = 0
+    let mut ends_in_hyphen = false
+    for i in 0u64 .. list.len(data) {
+        let b = data[i]
+        if b == b'.' {
+            if label_len == 0 || ends_in_hyphen {
+                return false
+            }
+            label_len = 0
+        } else {
+            if label_len == 63
+                || !(
+                    int.is_ascii_alpha(b) || int.is_ascii_digit(b) || (b == b'-' && label_len != 0)
+                ) {
+                return false
+            }
+            label_len += 1
+        }
+        ends_in_hyphen = b == b'-'
     }
-    validate_prefixes_flags(name, c.domain != None, root, c.secure, c.partitioned)?
-    if c.expires != None {
-        size += 10 + DATE_BYTES
-    }
-    if c.max_age != None {
-        size += 29
-    }
-    if c.secure {
-        size += 8
-    }
-    if c.http_only {
-        size += 10
-    }
-    if c.same_site != None {
-        size += 17
-    }
-    if c.partitioned {
-        size += 13
-    }
-    let mut out = string.with_capacity(size)
-    string.push(mut out, c.name)
-    string.push_char(mut out, '=')
-    string.push(mut out, c.value)
-    if let Some(civil) = expiry {
-        string.push(mut out, "; Expires=")
-        push_expiry(mut out, civil)
-    }
-    if let Some(seconds) = c.max_age {
-        string.push(mut out, "; Max-Age=")
-        string.push_radix(mut out, int.narrow(seconds), 10, 0, '0')
-    }
-    if let Some(domain) = c.domain {
-        string.push(mut out, "; Domain=")
-        string.push(mut out, domain)
-    }
-    if let Some(path) = c.path {
-        string.push(mut out, "; Path=")
-        string.push(mut out, path)
-    }
-    if c.secure {
-        string.push(mut out, "; Secure")
-    }
-    if c.http_only {
-        string.push(mut out, "; HttpOnly")
-    }
-    if let Some(site) = c.same_site {
-        string.push(mut out, "; SameSite=")
-        string.push(mut out, site_text(site))
-    }
-    if c.partitioned {
-        string.push(mut out, "; Partitioned")
-    }
-    Ok(take out)
+    label_len != 0 && !ends_in_hyphen
 }
 
 fn is_ipv4_literal(host: Bytes) -> bool noalloc {
@@ -1204,9 +852,10 @@ pub fn jar_store(
     now_unix_secs: i64,
     header_value: Bytes,
 ) -> Result[bool, Error] {
-    let mut parsed = owned_set_cookie(header_value, true)?
+    let sc = parse_set_cookie_agent(header_value)?
+    let mut parsed = set_cookie_to_owned(header_value, sc)?
     let name_bytes = string.as_bytes(parsed.name)
-    if starts_with_ascii_ci(name_bytes, string.as_bytes("__host-")) {
+    if starts_with_ascii_ci(name_bytes, b"__host-") {
         if !is_secure || !parsed.secure || parsed.domain != None {
             return Ok(false)
         }
@@ -1214,7 +863,7 @@ pub fn jar_store(
             Some(p) if p == "/" => {},
             _ => return Ok(false),
         }
-    } else if starts_with_ascii_ci(name_bytes, string.as_bytes("__secure-")) {
+    } else if starts_with_ascii_ci(name_bytes, b"__secure-") {
         if !is_secure || !parsed.secure {
             return Ok(false)
         }
@@ -1231,14 +880,12 @@ pub fn jar_store(
     }
     let (domain, host_only) = match replace(mut parsed.domain, None) {
         Some(take d) => {
-            if !valid_domain(string.as_bytes(d), mk_span(0, string.byte_len(d))) {
+            if !valid_jar_domain(string.as_bytes(d)) {
                 return Ok(false)
             }
             if !domain_matches(canon_host, d) {
                 return Ok(false)
             }
-            // An address or a single label is its own host only (the default public
-            // suffix rule), so no other host may set or receive its cookies.
             let narrow = is_ip_host(string.as_bytes(canon_host)) || !has_dot(d)
             if narrow && string.byte_len(d) != string.byte_len(canon_host) {
                 return Ok(false)

@@ -822,3 +822,423 @@ pub fn cookie_expiry_matches_http_date_across_calendar_boundaries() -> Result[()
     }
     Ok(())
 }
+
+fn cookie_law_rand(state: u64) -> u64 {
+    let mut s = state
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    s
+}
+
+@test
+pub fn cookie_prefix_separation_and_malformed_precedence() -> Result[(), String] {
+    // Prefix-violating Set-Cookie headers must still parse cleanly via parse_set_cookie
+    // and parse_set_cookie_owned (preserving exact spans), fail validate_* and write_*
+    // with the specific PrefixViolation, and return Ok(false) in jar_store.
+    let prefix_cases: List[
+        (Bytes, Bytes, Bytes, cookie.PrefixRule),
+    ] = [
+        (b"__Host-sid=1; Path=/", b"__Host-sid", b"1", HostRequiresSecure),
+        (b"  __host-sid = 1 ; Path=/ ", b"__host-sid", b"1", HostRequiresSecure),
+        (
+            b"\t__HOST-sid=val; Secure; Domain=example.com; Path=/",
+            b"__HOST-sid",
+            b"val",
+            HostForbidsDomain,
+        ),
+        (b"__Host-sid=1; Secure; Path=/app", b"__Host-sid", b"1", HostRequiresRootPath),
+        (b"__Host-sid=1; Secure", b"__Host-sid", b"1", HostRequiresRootPath),
+        (b"__Secure-sid=1; Path=/", b"__Secure-sid", b"1", SecureRequiresSecure),
+        (b"  __secure-sid=tok; HttpOnly", b"__secure-sid", b"tok", SecureRequiresSecure),
+        (b"sid=1; Partitioned", b"sid", b"1", PartitionedRequiresSecure),
+    ]
+    for (wire, want_name, want_val, want_rule) in prefix_cases {
+        let sc = cookie.parse_set_cookie(wire) ?=> |_| string.from("prefixed wire should parse")
+        if piece(wire, sc.name) != want_name || piece(wire, sc.value) != want_val {
+            return Error("prefixed Set-Cookie span shifted incorrectly")
+        }
+        if cookie.validate_set_cookie(wire, sc) != Error(PrefixViolation(want_rule)) {
+            return Error("validate_set_cookie returned wrong PrefixViolation")
+        }
+        let owned = cookie.parse_set_cookie_owned(wire)
+            ?=> |_| string.from("prefixed owned parse failed")
+        if cookie.validate_cookie(owned) != Error(PrefixViolation(want_rule)) {
+            return Error("validate_cookie returned wrong PrefixViolation")
+        }
+        if cookie.format_cookie(owned) != Error(PrefixViolation(want_rule)) {
+            return Error("format_cookie returned wrong PrefixViolation")
+        }
+        let mut j = cookie.jar()
+        let stored = cookie.jar_store(mut j, "example.com", "/", true, 1700000000, wire)
+            ?=> |_| string.from("jar_store should not error on prefix violation")
+        if stored || cookie.jar_len(j) != 0 {
+            return Error("jar_store stored a prefix-violating cookie")
+        }
+    }
+
+    // Grammar errors on prefixed names must keep exact error offsets and precede PrefixViolation.
+    let malformed_prefixed: List[
+        (Bytes, u64),
+    ] = [
+        (b"__Host-noeq", 0),
+        (b"  __Host-noeq", 2),
+        (b"__Host-bad name=1", 0),
+        (b"  __Secure-a=bad val", 13),
+        (b"__host-a=\"unclosed", 9),
+    ]
+    for (wire, want_pos) in malformed_prefixed {
+        match cookie.parse_set_cookie(wire) {
+            Error(Invalid(pos)) if pos == want_pos => {},
+            _ => return Error("malformed prefixed Set-Cookie offset mismatch"),
+        }
+    }
+
+    // Grammar errors in write_set_cookie take precedence over PrefixViolation and leave out untouched.
+    let mut out = clone(b"keep")
+    if cookie.write_set_cookie(
+        mut out,
+        b"__Host-bad name",
+        b"1",
+        None,
+        Some(b"/"),
+        None,
+        None,
+        false,
+        false,
+        None,
+        false,
+    )
+        != Error(Invalid(0))
+        || out != b"keep" {
+        return Error("malformed name must beat PrefixViolation without mutating out")
+    }
+    if cookie.write_set_cookie(
+        mut out,
+        b"__Host-sid",
+        b"1",
+        Some(b"bad-.abc"),
+        Some(b"/"),
+        None,
+        None,
+        true,
+        false,
+        None,
+        false,
+    )
+        != Error(Invalid(0))
+        || out != b"keep" {
+        return Error("malformed domain must beat PrefixViolation without mutating out")
+    }
+
+    // Every CTL byte in write_cookie_pair and write_set_cookie produces InvalidControl and leaves out intact.
+    for b in 0u64 .. 128 {
+        if b <= 8 || (b >= 10 && b <= 31) || b == 127 {
+            let ctl: u8 = int.narrow(b)
+            let mut bad = clone(b"ab")
+            let _ = list.push(mut bad, ctl)
+            let mut w = cookie.cookie_writer()
+            let mut buf = clone(b"x")
+            if cookie.write_cookie_pair(mut w, mut buf, bad, b"1") != Error(InvalidControl(2))
+                || cookie.write_cookie_pair(mut w, mut buf, b"a", bad) != Error(InvalidControl(2))
+                || cookie.write_set_cookie(
+                    mut buf,
+                    b"a",
+                    b"1",
+                    Some(clone(bad)),
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                    None,
+                    false,
+                )
+                    != Error(InvalidControl(2))
+                || cookie.write_set_cookie(
+                    mut buf,
+                    b"a",
+                    b"1",
+                    None,
+                    Some(clone(bad)),
+                    None,
+                    None,
+                    false,
+                    false,
+                    None,
+                    false,
+                )
+                    != Error(InvalidControl(2))
+                || buf != b"x" {
+                return Error("CTL rejection or atomicity failed on writer")
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+pub fn cookie_max_age_saturation_and_jar_policy_invariants() -> Result[(), String] {
+    // Last-valid-attribute-wins ordering across saturating and normal Max-Age values.
+    let ma_cases: List[
+        (Bytes, Option[i64]),
+    ] = [
+        (b"a=1; Max-Age=10; Max-Age=999999999999999999999999999999", Some(9223372036854775807)),
+        (b"a=1; Max-Age=999999999999999999999999999999; Max-Age=20", Some(20)),
+        (b"a=1; Max-Age=999999999999999999999999999999; Max-Age=bogus", Some(9223372036854775807)),
+        (
+            b"a=1; Max-Age=-999999999999999999999999999999; Max-Age=bogus",
+            Some(-9223372036854775808),
+        ),
+        (b"a=1; Max-Age=10; Max-Age=-999999999999999999999999999999", Some(-9223372036854775808)),
+        (b"a=1; Max-Age=-0", Some(0)),
+    ]
+    for (wire, want) in ma_cases {
+        let sc = cookie.parse_set_cookie(wire) ?=> |_| string.from("max-age case parse failed")
+        if sc.max_age != want {
+            return Error("Max-Age last-valid-wins / saturation mismatch")
+        }
+    }
+
+    // Jar policy: overflowing positive Max-Age persists; overflowing negative deletes even with future Expires.
+    let mut j = cookie.jar()
+    let now = 1700000000i64
+    let stored = cookie.jar_store(
+        mut j,
+        "app.example.com",
+        "/",
+        true,
+        now,
+        b"k=1; Max-Age=999999999999999999999999999999; Secure; Partitioned",
+    )
+        ?=> |_| string.from("huge positive jar_store failed")
+    if !stored
+        || cookie.jar_cookie_header(j, "app.example.com", "/", true, now + 1000000) != "k=1" {
+        return Error("huge positive Max-Age + Partitioned should persist over HTTPS")
+    }
+    let deleted = cookie.jar_store(
+        mut j,
+        "app.example.com",
+        "/",
+        true,
+        now + 10,
+        b"k=2; Max-Age=-999999999999999999999999999999; Expires=Fri, 31 Dec 2099 23:59:59 GMT",
+    )
+        ?=> |_| string.from("huge negative jar_store failed")
+    if deleted || cookie.jar_len(j) != 0 {
+        return Error("huge negative Max-Age must delete existing cookie")
+    }
+
+    // Invalid Domain attributes must reject storage (Ok(false)), never downgrade to host-only.
+    for bad_dom in [
+        b"a=1; Domain=http://app.example.com",
+        b"a=1; Domain=bad-.example.com",
+        b"a=1; Domain=.app.example.com.",
+        b"a=1; Domain=com",
+        b"a=1; Domain=172.31.9.9",
+    ] {
+        let ok = cookie.jar_store(mut j, "app.example.com", "/", true, now, bad_dom)
+            ?=> |_| string.from("invalid domain jar_store errored")
+        if ok || cookie.jar_len(j) != 0 {
+            return Error("invalid Domain attribute was wrongly stored")
+        }
+    }
+    // IP literal matching request_host is stored host-only; mismatching IP is rejected.
+    let ip_ok = cookie.jar_store(
+        mut j,
+        "192.168.0.10",
+        "/",
+        true,
+        now,
+        b"ip=1; Domain=192.168.0.10",
+    )
+        ?=> |_| string.from("same-IP jar_store failed")
+    let ip_bad = cookie.jar_store(
+        mut j,
+        "192.168.0.10",
+        "/",
+        true,
+        now,
+        b"ip2=2; Domain=172.31.9.9",
+    )
+        ?=> |_| string.from("other-IP jar_store failed")
+    if !ip_ok || ip_bad || cookie.jar_cookie_header(j, "192.168.0.10", "/", true, now) != "ip=1" {
+        return Error("IP Domain jar policy mismatch")
+    }
+    // Partitioned over HTTP or without Secure is rejected.
+    let part_http = cookie.jar_store(
+        mut j,
+        "app.example.com",
+        "/",
+        false,
+        now,
+        b"p=1; Secure; Partitioned",
+    )
+        ?=> |_| string.from("partitioned HTTP failed")
+    let part_nosec = cookie.jar_store(mut j, "app.example.com", "/", true, now, b"p=1; Partitioned")
+        ?=> |_| string.from("partitioned no-secure failed")
+    if part_http || part_nosec {
+        return Error("Partitioned policy must require Secure + HTTPS")
+    }
+    Ok(())
+}
+
+@test
+pub fn cookie_differential_parity_with_std_http_cookie() -> Result[(), String] {
+    let name_chars = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_."
+    let val_chars =
+        b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'()*+-./:<=>?@[]^_`{|}~"
+    let domains: List[Bytes] = [b"example.com", b"sub.example.org", b"a-1.test"]
+    let paths: List[Bytes] = [b"/", b"/app", b"/a/b/c"]
+    let timestamps: List[i64] = [-11644473600i64, 0i64, 784111777i64, 946684799i64, 2186514082i64]
+    let mut seed = 0x517cc1b727220a95u64
+    for trial in 0u64 .. 150 {
+        // Multi-pair Cookie header parity with std.http_cookie.
+        seed = cookie_law_rand(seed)
+        let count = 1 + (seed % 6)
+        let mut wire: Bytes = list.new()
+        let mut std_wire: Bytes = list.new()
+        let mut w = cookie.cookie_writer()
+        let mut sw = std.http_cookie.cookie_writer()
+        for _ in 0u64 .. count {
+            seed = cookie_law_rand(seed)
+            let nl = 1 + (seed % 10)
+            let mut nm: Bytes = list.with_capacity(nl)
+            for _ in 0u64 .. nl {
+                seed = cookie_law_rand(seed)
+                let _ = list.push(mut nm, name_chars[seed % list.len(name_chars)])
+            }
+            seed = cookie_law_rand(seed)
+            let vl = seed % 12
+            let mut vl_bytes: Bytes = list.with_capacity(vl + 2)
+            let quoted = (seed >> 8) % 3 == 0
+            if quoted {
+                let _ = list.push(mut vl_bytes, b'"')
+            }
+            for _ in 0u64 .. vl {
+                seed = cookie_law_rand(seed)
+                let _ = list.push(mut vl_bytes, val_chars[seed % list.len(val_chars)])
+            }
+            if quoted {
+                let _ = list.push(mut vl_bytes, b'"')
+            }
+            let _ = cookie.write_cookie_pair(mut w, mut wire, nm, vl_bytes)
+                ?=> |_| string.from("web write_cookie_pair failed")
+            let _ = std.http_cookie.write_cookie_pair(mut sw, mut std_wire, nm, vl_bytes)
+                ?=> |_| string.from("std write_cookie_pair failed")
+        }
+        if wire != std_wire {
+            return Error("Cookie header output differed from std.http_cookie")
+        }
+        let mut pairs: List[cookie.Pair] = list.new()
+        let mut std_pairs: List[std.http_cookie.Pair] = list.new()
+        let _ = cookie.parse_cookie(mut pairs, wire, count)
+            ?=> |_| string.from("web parse_cookie failed")
+        let _ = std.http_cookie.parse_cookie(mut std_pairs, wire, count)
+            ?=> |_| string.from("std parse_cookie failed")
+        if pairs != std_pairs {
+            return Error("parse_cookie spans differed from std.http_cookie")
+        }
+
+        // Set-Cookie wire & parse parity with std.http_cookie (+ Partitioned suffix).
+        seed = cookie_law_rand(seed)
+        let prefix_mode = trial % 4
+        let nm: Bytes = if prefix_mode == 1 {
+            b"__Secure-k"
+        } else if prefix_mode == 2 {
+            b"__Host-k"
+        } else if prefix_mode == 3 {
+            b"__host-k"
+        } else {
+            b"k"
+        }
+        let partitioned = (seed & 1) != 0
+        let secure = prefix_mode != 0 || partitioned || (seed & 2) != 0
+        let http_only = (seed & 4) != 0
+        let domain: Option[Bytes] = if prefix_mode >= 2 || (seed & 8) == 0 {
+            None
+        } else {
+            Some(clone(domains[(seed >> 4) % list.len(domains)]))
+        }
+        let path: Option[Bytes] = if prefix_mode >= 2 {
+            Some(b"/")
+        } else if (seed & 16) == 0 {
+            None
+        } else {
+            Some(clone(paths[(seed >> 6) % list.len(paths)]))
+        }
+        let expires = if (seed & 32) == 0 {
+            None
+        } else {
+            std.time.from_unix(timestamps[(seed >> 8) % list.len(timestamps)], 0)
+        }
+        let max_age: Option[i64] = match (seed >> 10) % 3 {
+            0 => None,
+            1 => Some(0),
+            _ => Some(int.narrow((seed >> 12) % 86400)),
+        }
+        let same_site: Option[cookie.SameSite] = match (seed >> 16) % 4 {
+            0 => None,
+            1 => Some(Lax),
+            2 => Some(Strict),
+            _ => Some(SameSiteNone),
+        }
+        let mut got: Bytes = list.new()
+        let _ = cookie.write_set_cookie(
+            mut got,
+            nm,
+            b"v123",
+            domain,
+            path,
+            expires,
+            max_age,
+            secure,
+            http_only,
+            same_site,
+            partitioned,
+        )
+            ?=> |_| string.from("web write_set_cookie failed")
+        let mut expected: Bytes = list.new()
+        let _ = std.http_cookie.write_set_cookie(
+            mut expected,
+            nm,
+            b"v123",
+            domain,
+            path,
+            expires,
+            max_age,
+            secure,
+            http_only,
+            same_site,
+        )
+            ?=> |_| string.from("std write_set_cookie failed")
+        if partitioned {
+            list.append(mut expected, b"; Partitioned")
+        }
+        if got != expected {
+            return Error("write_set_cookie differed from std.http_cookie")
+        }
+        let parsed = cookie.parse_set_cookie(got) ?=> |_| string.from("round-trip parse failed")
+        let std_parsed = std.http_cookie.parse_set_cookie(got)
+            ?=> |_| string.from("std round-trip parse failed")
+        if parsed.name != std_parsed.name
+            || parsed.value != std_parsed.value
+            || parsed.expires != std_parsed.expires
+            || parsed.max_age != std_parsed.max_age
+            || parsed.domain != std_parsed.domain
+            || parsed.path != std_parsed.path
+            || parsed.secure != std_parsed.secure
+            || parsed.http_only != std_parsed.http_only
+            || parsed.same_site != std_parsed.same_site
+            || parsed.partitioned != partitioned {
+            return Error("parse_set_cookie disagreed with std.http_cookie")
+        }
+        let owned = cookie.parse_set_cookie_owned(got)
+            ?=> |_| string.from("round-trip owned parse failed")
+        let formatted = cookie.format_cookie(owned) ?=> |_| string.from("format_cookie failed")
+        if string.as_bytes(formatted) != got {
+            return Error("format_cookie differed from write_set_cookie")
+        }
+    }
+    Ok(())
+}

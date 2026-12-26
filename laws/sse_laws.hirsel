@@ -389,3 +389,254 @@ pub fn sse_text_and_bounded_byte_encoders_agree() -> Result[(), String] {
     }
     Ok(())
 }
+
+fn sse_rand(state: u64) -> u64 {
+    let mut s = state
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    s
+}
+
+fn run_chunked_sse(
+    wire: Bytes,
+    step: u64,
+    insert_empty: bool,
+    max_bytes: u64,
+) -> Result[(Bytes, Bytes, Option[u64]), sse.SseError] {
+    let mut d = sse.decoder(max_bytes)
+    let mut seen: Bytes = list.new()
+    let n = list.len(wire)
+    let mut at: u64 = 0
+    while at < n {
+        let stop = order.min(at + step, n)
+        match sse.feed(
+            mut d,
+            list.slice(wire, at, stop),
+            fn(name: Bytes, data: Bytes, id: Bytes) -> sse.FeedControl[()] {
+                list.append(mut seen, name)
+                let _ = list.push(mut seen, b'|')
+                list.append(mut seen, data)
+                let _ = list.push(mut seen, b'|')
+                list.append(mut seen, id)
+                let _ = list.push(mut seen, b';')
+                Continue
+            },
+        ) {
+            Ok(Consumed(got)) => if got != stop - at {
+                return Error(Field)
+            },
+            Ok(Stopped(_)) => return Error(Field),
+            Error(Decode(e, _)) => return Error(e),
+            Error(Callback(_, _)) => return Error(Field),
+        }
+        if insert_empty {
+            match sse.feed(
+                mut d,
+                b"",
+                fn(_n: Bytes, _d: Bytes, _i: Bytes) -> sse.FeedControl[()] {
+                    Continue
+                },
+            ) {
+                Ok(Consumed(0)) => {},
+                _ => return Error(Field),
+            }
+        }
+        at = stop
+    }
+    sse.finish(mut d)
+    let last = clone(sse.last_event_id(d))
+    let retry = sse.retry_ms(d)
+    Ok((take seen, take last, retry))
+}
+
+@test
+pub fn sse_streaming_chunk_equivalence_and_std_parity() -> Result[(), String] {
+    let streams: List[
+        Bytes,
+    ] = [
+        b"\xef\xbb\xbfid: 1\r\nretry: 00018446744073709551615\r\ndata: a\r\ndata: b\r\n\r\n",
+        b"\xef\xbb\xbf: comment\r\nevent: up\rdata: x\xef\xbb\xbf\0\xc3\xa9\xff\xe2\x82A\xed\xa0\x80\xf0\x9f\x98\r\n\r\nid: keep\nretry: 18446744073709551616\nretry: +5\nretry: 42\ndata: ok\r\rid: dropped\ndata: partial",
+        b"event:\xff\xfe\nid: ok\ndata: 1\r\n\r\nid: bad\0id\ndata: 2\n\nid\ndata: 3\n\n",
+    ]
+    for wire in streams {
+        let base = run_chunked_sse(wire, list.len(wire), false, 256)
+            ?=> |_| string.from("whole-stream decode failed")
+        for step in [1u64, 2u64, 3u64, 5u64, 7u64] {
+            for insert_empty in [false, true] {
+                let got = run_chunked_sse(wire, step, insert_empty, 256)
+                    ?=> |_| string.from("chunked decode failed")
+                if got.0 != base.0 || got.1 != base.1 || got.2 != base.2 {
+                    return Error("chunking changed SSE decode output")
+                }
+            }
+        }
+        let mut sd = std.sse.decoder(256)
+        let mut std_seen: Bytes = list.new()
+        let _ = std.sse.feed(
+            mut sd,
+            wire,
+            fn(name: Bytes, data: Bytes, id: Bytes) -> std.sse.FeedControl[()] {
+                list.append(mut std_seen, name)
+                let _ = list.push(mut std_seen, b'|')
+                list.append(mut std_seen, data)
+                let _ = list.push(mut std_seen, b'|')
+                list.append(mut std_seen, id)
+                let _ = list.push(mut std_seen, b';')
+                Continue
+            },
+        )
+            ?=> |_| string.from("std.sse decode failed")
+        std.sse.finish(mut sd)
+        if std_seen != base.0
+            || std.sse.last_event_id(sd) != base.1
+            || std.sse.retry_ms(sd) != base.2 {
+            return Error("sse diverged from std.sse")
+        }
+    }
+
+    // Stop right on a trailing CR at chunk boundary; next chunk starts with LF.
+    let mut d = sse.decoder(64)
+    let mut got: Bytes = list.new()
+    let p1 = sse.feed(
+        mut d,
+        b"data: one\r\n\r",
+        fn(_n: Bytes, data: Bytes, _i: Bytes) -> sse.FeedControl[()] {
+            list.append(mut got, data)
+            Stop
+        },
+    )
+        ?=> |_| string.from("stop on split CRLF failed")
+    if p1 != Stopped(12) {
+        return Error("expected Stopped(12) on split CRLF")
+    }
+    let p_empty = sse.feed(
+        mut d,
+        b"",
+        fn(_n: Bytes, _d: Bytes, _i: Bytes) -> sse.FeedControl[()] {
+            Continue
+        },
+    )
+        ?=> |_| string.from("empty chunk after Stop failed")
+    if p_empty != Consumed(0) {
+        return Error("expected Consumed(0) on empty chunk")
+    }
+    let p2 = sse.feed(
+        mut d,
+        b"\ndata: two\n\n",
+        fn(_n: Bytes, data: Bytes, _i: Bytes) -> sse.FeedControl[()] {
+            let _ = list.push(mut got, b',')
+            list.append(mut got, data)
+            Continue
+        },
+    )
+        ?=> |_| string.from("resume after split CRLF failed")
+    if p2 != Consumed(12) || got != b"one,two" {
+        return Error("split CRLF across Stop + empty chunk lost or doubled separator")
+    }
+
+    // Overflow due to UTF-8 U+FFFD expansion stops the decoder and refuses further feeds.
+    let mut cap_d = sse.decoder(11)
+    match sse.feed(
+        mut cap_d,
+        b"event:\xff\xff\xff\xff\ndata: ok\n\n",
+        fn(_n: Bytes, _d: Bytes, _i: Bytes) -> sse.FeedControl[()] {
+            Continue
+        },
+    ) {
+        Error(Decode(TooLarge, 11)) => {},
+        _ => return Error("expected TooLarge on U+FFFD expansion overflow"),
+    }
+    match sse.feed(
+        mut cap_d,
+        b"data: after\n\n",
+        fn(_n: Bytes, _d: Bytes, _i: Bytes) -> sse.FeedControl[()] {
+            Continue
+        },
+    ) {
+        Error(Decode(TooLarge, 0)) => {},
+        _ => return Error("stopped decoder must refuse subsequent feeds"),
+    }
+    Ok(())
+}
+
+@test
+pub fn sse_encoder_exact_fit_rollback_and_head_defaults() -> Result[(), String] {
+    let parts: List[String] = ["", "a", "é", "🦋", "\r", "\n", "\r\n", "x\ry\nz\r\n"]
+    let names: List[Option[String]] = [None, Some(""), Some("msg"), Some("更新")]
+    let ids: List[Option[String]] = [None, Some(""), Some("42"), Some("run.é")]
+    let mut seed = 0x9e3779b97f4a7c15u64
+    for _ in 0u64 .. 120 {
+        seed = sse_rand(seed)
+        let name = clone(names[seed % list.len(names)])
+        seed = sse_rand(seed)
+        let id = clone(ids[seed % list.len(ids)])
+        let mut body = string.new()
+        let pieces = seed % 5
+        for _ in 0u64 .. pieces {
+            seed = sse_rand(seed)
+            string.push(mut body, parts[seed % list.len(parts)])
+        }
+        let raw = string.as_bytes(body)
+        let size = sse.event_size(name, id, raw) ?=> |_| string.from("event_size failed")
+        let prefix = b":\n\n"
+        let exact_cap = list.len(prefix) + size
+        let mut exact = sse.buffer(exact_cap)
+        let _ = sse.comment(mut exact, "") ?=> |_| string.from("prefix comment failed")
+        let _ = sse.event(mut exact, name, id, raw) ?=> |_| string.from("exact-fit event failed")
+        if list.len(sse.as_bytes(exact)) != exact_cap {
+            return Error("event_size disagreed with encoded byte length")
+        }
+        let mut short = sse.buffer(exact_cap - 1)
+        let _ = sse.comment(mut short, "") ?=> |_| string.from("short prefix comment failed")
+        match sse.event(mut short, name, id, raw) {
+            Error(TooLarge) => if sse.as_bytes(short) != prefix {
+                return Error("TooLarge event did not roll back buffer")
+            },
+            _ => return Error("expected TooLarge for exact_cap - 1"),
+        }
+        let text = sse.encode_event(name, id, body) ?=> |_| string.from("encode_event failed")
+        let encoded_slice = list.slice(sse.as_bytes(exact), list.len(prefix), exact_cap)
+        if string.as_bytes(text) != encoded_slice {
+            return Error("encode_event differed from sse.event")
+        }
+        let mut std_buf = std.sse.buffer(size)
+        let _ = std.sse.event(mut std_buf, name, id, raw)
+            ?=> |_| string.from("std.sse.event failed")
+        if std.sse.as_bytes(std_buf) != encoded_slice {
+            return Error("sse.event differed from std.sse.event")
+        }
+    }
+
+    // Full head_defaults truth table.
+    let ct_cases: List[
+        (Bytes, bool),
+    ] = [
+        (b"text/event-stream", true),
+        (b"TEXT/EVENT-STREAM; charset=utf-8", true),
+        (b"text/event-stream\t ;foo=bar", true),
+        (b"text/event-stream2", false),
+        (b"text/plain", false),
+    ]
+    for (ct, is_sse) in ct_cases {
+        for has_cc in [false, true] {
+            for has_ab in [false, true] {
+                let mut hdrs: List[(Bytes, Bytes)] = list.new()
+                list.push(mut hdrs, (clone(b"Content-Type"), clone(ct)))
+                if has_cc {
+                    list.push(mut hdrs, (clone(b"Cache-Control"), clone(b"private")))
+                }
+                if has_ab {
+                    list.push(mut hdrs, (clone(b"X-Accel-Buffering"), clone(b"yes")))
+                }
+                let hd = sse.head_defaults(hdrs)
+                if hd.event_stream != is_sse
+                    || hd.cache_control_default != (is_sse && !has_cc)
+                    || hd.accel_buffering_default != (is_sse && !has_ab) {
+                    return Error("head_defaults truth table mismatch")
+                }
+            }
+        }
+    }
+    Ok(())
+}
