@@ -1133,26 +1133,18 @@ fn saturating_add_i64(a: i64, b: i64) -> i64 noalloc {
     }
 }
 
-fn remove_matching(
-    mut entries: List[StoredCookie],
+fn matching_index(
+    entries: List[StoredCookie],
     name: String,
     domain: String,
     path: String,
 ) -> Option[u64] {
-    let mut idx: Option[u64] = None
     for i in 0u64 .. list.len(entries) {
         if entries[i].name == name && entries[i].domain == domain && entries[i].path == path {
-            idx = Some(i)
-            break
+            return Some(i)
         }
     }
-    match idx {
-        Some(i) => {
-            let old = list.remove(mut entries, i)
-            Some(old.creation_seq)
-        },
-        None => None,
-    }
+    None
 }
 
 fn has_dot(domain: String) -> bool noalloc {
@@ -1212,7 +1204,7 @@ pub fn jar_store(
     now_unix_secs: i64,
     header_value: Bytes,
 ) -> Result[bool, Error] {
-    let parsed = owned_set_cookie(header_value, true)?
+    let mut parsed = owned_set_cookie(header_value, true)?
     let name_bytes = string.as_bytes(parsed.name)
     if starts_with_ascii_ci(name_bytes, string.as_bytes("__host-")) {
         if !is_secure || !parsed.secure || parsed.domain != None {
@@ -1237,8 +1229,8 @@ pub fn jar_store(
     if string.byte_len(canon_host) == 0 {
         return Ok(false)
     }
-    let (domain, host_only) = match parsed.domain {
-        Some(d) => {
+    let (domain, host_only) = match replace(mut parsed.domain, None) {
+        Some(take d) => {
             if !valid_domain(string.as_bytes(d), mk_span(0, string.byte_len(d))) {
                 return Ok(false)
             }
@@ -1251,12 +1243,12 @@ pub fn jar_store(
             if narrow && string.byte_len(d) != string.byte_len(canon_host) {
                 return Ok(false)
             }
-            (string.from(d), narrow)
+            (take d, narrow)
         },
-        None => (string.from(canon_host), true),
+        None => (take canon_host, true),
     }
-    let path = match parsed.path {
-        Some(p) => string.from(p),
+    let path = match replace(mut parsed.path, None) {
+        Some(take p) => take p,
         None => default_path(request_path),
     }
     let mut expired = false
@@ -1278,12 +1270,15 @@ pub fn jar_store(
     if !is_secure && covers_secure(j, parsed.name, domain, path, now_unix_secs) {
         return Ok(false)
     }
-    let old_seq = remove_matching(mut j.entries, parsed.name, domain, path)
+    let existing = matching_index(j.entries, parsed.name, domain, path)
     if expired {
+        if let Some(i) = existing {
+            let _ = list.swap_remove(mut j.entries, i)
+        }
         return Ok(false)
     }
-    let seq = match old_seq {
-        Some(s) => s,
+    let seq = match existing {
+        Some(i) => j.entries[i].creation_seq,
         None => {
             let s = j.next_seq
             j.next_seq += 1
@@ -1291,8 +1286,8 @@ pub fn jar_store(
         },
     }
     let entry = StoredCookie(
-        name: string.from(parsed.name),
-        value: string.from(parsed.value),
+        name: replace(mut parsed.name, string.new()),
+        value: replace(mut parsed.value, string.new()),
         domain: take domain,
         host_only: host_only,
         path: take path,
@@ -1303,7 +1298,12 @@ pub fn jar_store(
         expiry_unix_secs: expiry,
         creation_seq: seq,
     )
-    list.push(mut j.entries, take entry)
+    match existing {
+        Some(i) => {
+            j.entries[i] = take entry
+        },
+        None => list.push(mut j.entries, take entry),
+    }
     Ok(true)
 }
 
@@ -1323,6 +1323,20 @@ pub fn jar_prune(mut j: CookieJar, now_unix_secs: i64) -> u64 {
     before - list.len(j.entries)
 }
 
+type CookieMatch {
+    path_len: u64,
+    creation_seq: u64,
+    index: u64,
+}
+
+fn match_order(a: CookieMatch, b: CookieMatch) -> Order noalloc {
+    if a.path_len == b.path_len {
+        order.compare(a.creation_seq, b.creation_seq)
+    } else {
+        order.compare(b.path_len, a.path_len)
+    }
+}
+
 /// Returns all `(name, value)` pairs matching the given request context and
 /// timestamp, ordered per RFC 6265 §5.4 (longer paths first, then earlier
 /// creation order).
@@ -1334,12 +1348,7 @@ pub fn jar_match(
     now_unix_secs: i64,
 ) -> List[(String, String)] {
     let canon_host = ascii_lowercase(request_host)
-    let req_path = if string.byte_len(request_path) == 0 {
-        string.from("/")
-    } else {
-        string.from(request_path)
-    }
-    let mut matched_idx: List[u64] = list.new()
+    let mut matches: List[CookieMatch] = list.with_capacity(order.min(list.len(j.entries), 64))
     for i in 0u64 .. list.len(j.entries) {
         let expired = match j.entries[i].expiry_unix_secs {
             Some(exp) => exp <= now_unix_secs,
@@ -1359,34 +1368,42 @@ pub fn jar_match(
         if !dom_ok {
             continue
         }
-        if !path_matches(req_path, j.entries[i].path) {
+        let path = view j.entries[i].path
+        let path_ok = if string.byte_len(request_path) == 0 {
+            path == "/"
+        } else {
+            path_matches(request_path, path)
+        }
+        if !path_ok {
             continue
         }
-        list.push(mut matched_idx, i)
+        list.push(
+            mut matches,
+            CookieMatch(
+                path_len: string.byte_len(path),
+                creation_seq: j.entries[i].creation_seq,
+                index: i,
+            ),
+        )
     }
-    // RFC 6265 §5.4 ordering: longest path first, then earliest creation_seq.
-    let n = list.len(matched_idx)
-    for i in 1u64 .. n {
-        let key_idx = matched_idx[i]
-        let key_plen = string.byte_len(j.entries[key_idx].path)
-        let key_seq = j.entries[key_idx].creation_seq
-        let mut pos = i
-        while pos > 0 {
-            let prev_idx = matched_idx[pos - 1]
-            let prev_plen = string.byte_len(j.entries[prev_idx].path)
-            let prev_seq = j.entries[prev_idx].creation_seq
-            let comes_before = key_plen > prev_plen || (key_plen == prev_plen && key_seq < prev_seq)
-            if !comes_before {
-                break
+    let n = list.len(matches)
+    if n > 64 {
+        list.sort(mut matches, match_order)
+    } else if n > 1 {
+        for i in 1u64 .. n {
+            let key = matches[i]
+            let mut pos = i
+            while pos > 0 && match_order(key, matches[pos - 1]) == Less {
+                matches[pos] = matches[pos - 1]
+                pos -= 1
             }
-            matched_idx[pos] = prev_idx
-            pos -= 1
+            matches[pos] = key
         }
-        matched_idx[pos] = key_idx
     }
     let mut out: List[(String, String)] = list.with_capacity(n)
-    for idx in matched_idx {
-        list.push(mut out, (string.from(j.entries[idx].name), string.from(j.entries[idx].value)))
+    for m in matches {
+        let c = view j.entries[m.index]
+        list.push(mut out, (string.from(c.name), string.from(c.value)))
     }
     take out
 }

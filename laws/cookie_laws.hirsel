@@ -546,6 +546,80 @@ pub fn cookie_jar_matching_and_lifecycle() -> Result[(), String] {
     Ok(())
 }
 
+@test
+pub fn large_jar_orders_paths_then_creation_time() -> Result[(), String] {
+    let paths: List[String] = ["/", "/a", "/a/b", "/a/b/c"]
+    let mut j = cookie.jar()
+    for i in 0u64 .. 128 {
+        let wire = "k\(i)=v\(i); Path=\(paths[i % 4])"
+        let stored = cookie.jar_store(mut j, "example.org", "/", true, 0, string.as_bytes(wire))
+            ?=> |_| string.from("could not seed jar")
+        if !stored {
+            return Error("unexpected rejection")
+        }
+    }
+    let pairs = cookie.jar_match(j, "example.org", "/a/b/c/d", true, 0)
+    if list.len(pairs) != 128 {
+        return Error("missing matches")
+    }
+    for rank in 0u64 .. 128 {
+        let i = (rank % 32) * 4 + (3 - rank / 32)
+        if pairs[rank].0 != "k\(i)" || pairs[rank].1 != "v\(i)" {
+            return Error("unexpected match at rank \(rank)")
+        }
+    }
+
+    let _ = cookie.jar_store(mut j, "example.org", "/", true, 1, b"k3=; Path=/a/b/c; Max-Age=0")
+        ?=> |_| string.from("delete failed")
+    let _ = cookie.jar_store(mut j, "example.org", "/", true, 1, b"k7=new; Path=/a/b/c")
+        ?=> |_| string.from("update failed")
+    let _ = cookie.jar_store(mut j, "example.org", "/", true, 1, b"k3=back; Path=/a/b/c")
+        ?=> |_| string.from("reinsert failed")
+    let updated = cookie.jar_match(j, "example.org", "/a/b/c/d", true, 1)
+    if list.len(updated) != 128
+        || updated[0].0 != "k7"
+        || updated[0].1 != "new"
+        || updated[31].0 != "k3"
+        || updated[31].1 != "back" {
+        return Error("replacement must keep its rank and reinsertion must get a new rank")
+    }
+    for rank in 1u64 .. 128 {
+        if rank != 31 {
+            let old = if rank < 31 {
+                rank + 1
+            } else {
+                rank
+            }
+            if updated[rank] != pairs[old] {
+                return Error("unaffected cookie out of order at rank \(rank)")
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+pub fn jar_deletion_preserves_order_and_other_paths() -> Result[(), String] {
+    let mut j = cookie.jar()
+    for line in [
+        b"id=root; Path=/",
+        b"id=inner; Path=/a",
+        b"x=1; Path=/",
+        b"y=2; Path=/",
+        b"z=3; Path=/",
+        b"id=; Path=/; Max-Age=0",
+        b"x=updated; Path=/",
+    ] {
+        let _ = cookie.jar_store(mut j, "example.org", "/", true, 0, line)
+            ?=> |_| string.from("jar store failed")
+    }
+    if cookie.jar_cookie_header(j, "example.org", "/a", true, 1) != "id=inner; x=updated; y=2; z=3"
+        || cookie.jar_cookie_header(j, "example.org", "", true, 1) != "x=updated; y=2; z=3" {
+        return Error("deletion changed another path or the order of surviving cookies")
+    }
+    Ok(())
+}
+
 /// RFC 6265 §5: a user agent that receives each http-state parser case's Set-Cookie headers
 /// at http://home.example.org/cookie-parser sends exactly the upstream Cookie header.
 @test
