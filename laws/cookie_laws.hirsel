@@ -29,7 +29,13 @@ pub fn cookie_pairs_round_trip() -> Result[(), String] {
     // Pair cap refuses a third pair without mutating existing output.
     match cookie.parse_cookie(mut pairs, b"a=1; b=2; c=3", 2) {
         Error(TooMany) => {},
-        _ => return Error("expected TooMany for 3 pairs with cap 2"),
+        Ok(..)
+            | Error(
+                cookie.Invalid(..)
+                    | cookie.TooMany
+                    | cookie.InvalidControl(..)
+                    | cookie.PrefixViolation(..),
+            ) => return Error("expected TooMany for 3 pairs with cap 2"),
     }
     if list.len(pairs) != 2 || piece(out, pairs[0].name) != b"SID" {
         return Error("failed parse_cookie mutated output")
@@ -94,7 +100,13 @@ pub fn set_cookie_max_age_and_dates() -> Result[(), String] {
         false,
     ) {
         Error(Invalid(0)) => {},
-        _ => return Error("negative Max-Age must be rejected on write"),
+        Ok(..)
+            | Error(
+                cookie.Invalid(..)
+                    | cookie.TooMany
+                    | cookie.InvalidControl(..)
+                    | cookie.PrefixViolation(..),
+            ) => return Error("negative Max-Age must be rejected on write"),
     }
     let _ = cookie.write_set_cookie(
         mut out,
@@ -220,7 +232,13 @@ pub fn set_cookie_max_age_and_dates() -> Result[(), String] {
         false,
     ) {
         Error(Invalid(0)) => {},
-        _ => return Error("year 1600 must be rejected on write"),
+        Ok(..)
+            | Error(
+                cookie.Invalid(..)
+                    | cookie.TooMany
+                    | cookie.InvalidControl(..)
+                    | cookie.PrefixViolation(..),
+            ) => return Error("year 1600 must be rejected on write"),
     }
 
     // Invalid Max-Age values ignored; valid & overflowing digits handled.
@@ -259,12 +277,24 @@ pub fn cookie_control_chars_and_delimiters_rejected() -> Result[(), String] {
             list.append(mut wire, b"r")
             match cookie.parse_set_cookie(wire) {
                 Error(InvalidControl(6)) => {},
-                _ => return Error("expected InvalidControl for CTL byte in Set-Cookie"),
+                Ok(..)
+                    | Error(
+                        cookie.Invalid(..)
+                            | cookie.TooMany
+                            | cookie.InvalidControl(..)
+                            | cookie.PrefixViolation(..),
+                    ) => return Error("expected InvalidControl for CTL byte in Set-Cookie"),
             }
             let mut pairs: List[cookie.Pair] = list.new()
             match cookie.parse_cookie(mut pairs, wire, 4) {
                 Error(InvalidControl(6)) => {},
-                _ => return Error("expected InvalidControl for CTL byte in Cookie"),
+                Ok(..)
+                    | Error(
+                        cookie.Invalid(..)
+                            | cookie.TooMany
+                            | cookie.InvalidControl(..)
+                            | cookie.PrefixViolation(..),
+                    ) => return Error("expected InvalidControl for CTL byte in Cookie"),
             }
         }
     }
@@ -294,7 +324,13 @@ pub fn cookie_control_chars_and_delimiters_rejected() -> Result[(), String] {
     for w in invalid_wires {
         match cookie.parse_set_cookie(string.as_bytes(w)) {
             Error(Invalid(_)) => {},
-            _ => return Error("malformed cookie wire should fail"),
+            Ok(..)
+                | Error(
+                    cookie.Invalid(..)
+                        | cookie.TooMany
+                        | cookie.InvalidControl(..)
+                        | cookie.PrefixViolation(..),
+                ) => return Error("malformed cookie wire should fail"),
         }
     }
 
@@ -316,7 +352,13 @@ pub fn cookie_control_chars_and_delimiters_rejected() -> Result[(), String] {
             false,
         ) {
             Error(Invalid(_)) => {},
-            _ => return Error("invalid domain must be rejected by serializer"),
+            Ok(..)
+                | Error(
+                    cookie.Invalid(..)
+                        | cookie.TooMany
+                        | cookie.InvalidControl(..)
+                        | cookie.PrefixViolation(..),
+                ) => return Error("invalid domain must be rejected by serializer"),
         }
     }
 
@@ -348,19 +390,67 @@ pub fn cookie_samesite_and_prefixes() -> Result[(), String] {
     // __Host- prefix validation (including case-insensitive __host-).
     match cookie.validate_prefixes(b"__Host-sid", None, Some(b"/"), false, false) {
         Error(PrefixViolation(HostRequiresSecure)) => {},
-        _ => return Error("__Host- must require Secure"),
+        Ok(..)
+            | Error(
+                cookie.Invalid(..)
+                    | cookie.TooMany
+                    | cookie.InvalidControl(..)
+                    | cookie.PrefixViolation(
+                        cookie.HostRequiresSecure
+                            | cookie.HostRequiresRootPath
+                            | cookie.HostForbidsDomain
+                            | cookie.SecureRequiresSecure
+                            | cookie.PartitionedRequiresSecure,
+                    ),
+            ) => return Error("__Host- must require Secure"),
     }
     match cookie.validate_prefixes(b"__host-sid", Some(b"example.com"), Some(b"/"), true, false) {
         Error(PrefixViolation(HostForbidsDomain)) => {},
-        _ => return Error("__host- must forbid Domain"),
+        Ok(..)
+            | Error(
+                cookie.Invalid(..)
+                    | cookie.TooMany
+                    | cookie.InvalidControl(..)
+                    | cookie.PrefixViolation(
+                        cookie.HostRequiresSecure
+                            | cookie.HostRequiresRootPath
+                            | cookie.HostForbidsDomain
+                            | cookie.SecureRequiresSecure
+                            | cookie.PartitionedRequiresSecure,
+                    ),
+            ) => return Error("__host- must forbid Domain"),
     }
     match cookie.validate_prefixes(b"__Host-sid", None, Some(b"/app"), true, false) {
         Error(PrefixViolation(HostRequiresRootPath)) => {},
-        _ => return Error("__Host- must require Path=/"),
+        Ok(..)
+            | Error(
+                cookie.Invalid(..)
+                    | cookie.TooMany
+                    | cookie.InvalidControl(..)
+                    | cookie.PrefixViolation(
+                        cookie.HostRequiresSecure
+                            | cookie.HostRequiresRootPath
+                            | cookie.HostForbidsDomain
+                            | cookie.SecureRequiresSecure
+                            | cookie.PartitionedRequiresSecure,
+                    ),
+            ) => return Error("__Host- must require Path=/"),
     }
     match cookie.validate_prefixes(b"__Host-sid", None, None, true, false) {
         Error(PrefixViolation(HostRequiresRootPath)) => {},
-        _ => return Error("__Host- without Path must fail"),
+        Ok(..)
+            | Error(
+                cookie.Invalid(..)
+                    | cookie.TooMany
+                    | cookie.InvalidControl(..)
+                    | cookie.PrefixViolation(
+                        cookie.HostRequiresSecure
+                            | cookie.HostRequiresRootPath
+                            | cookie.HostForbidsDomain
+                            | cookie.SecureRequiresSecure
+                            | cookie.PartitionedRequiresSecure,
+                    ),
+            ) => return Error("__Host- without Path must fail"),
     }
     let _ = cookie.validate_prefixes(b"__Host-sid", None, Some(b"/"), true, false)
         ?=> |_| string.from("valid __Host- should pass")
@@ -374,11 +464,35 @@ pub fn cookie_samesite_and_prefixes() -> Result[(), String] {
         false,
     ) {
         Error(PrefixViolation(SecureRequiresSecure)) => {},
-        _ => return Error("__Secure- must require Secure"),
+        Ok(..)
+            | Error(
+                cookie.Invalid(..)
+                    | cookie.TooMany
+                    | cookie.InvalidControl(..)
+                    | cookie.PrefixViolation(
+                        cookie.HostRequiresSecure
+                            | cookie.HostRequiresRootPath
+                            | cookie.HostForbidsDomain
+                            | cookie.SecureRequiresSecure
+                            | cookie.PartitionedRequiresSecure,
+                    ),
+            ) => return Error("__Secure- must require Secure"),
     }
     match cookie.validate_prefixes(b"__secure-sid", None, None, false, false) {
         Error(PrefixViolation(SecureRequiresSecure)) => {},
-        _ => return Error("__secure- must require Secure"),
+        Ok(..)
+            | Error(
+                cookie.Invalid(..)
+                    | cookie.TooMany
+                    | cookie.InvalidControl(..)
+                    | cookie.PrefixViolation(
+                        cookie.HostRequiresSecure
+                            | cookie.HostRequiresRootPath
+                            | cookie.HostForbidsDomain
+                            | cookie.SecureRequiresSecure
+                            | cookie.PartitionedRequiresSecure,
+                    ),
+            ) => return Error("__secure- must require Secure"),
     }
     let _ = cookie.validate_prefixes(
         b"__Secure-sid",
@@ -392,7 +506,19 @@ pub fn cookie_samesite_and_prefixes() -> Result[(), String] {
     // Partitioned (CHIPS) requires Secure.
     match cookie.validate_prefixes(b"sid", None, Some(b"/"), false, true) {
         Error(PrefixViolation(PartitionedRequiresSecure)) => {},
-        _ => return Error("Partitioned must require Secure"),
+        Ok(..)
+            | Error(
+                cookie.Invalid(..)
+                    | cookie.TooMany
+                    | cookie.InvalidControl(..)
+                    | cookie.PrefixViolation(
+                        cookie.HostRequiresSecure
+                            | cookie.HostRequiresRootPath
+                            | cookie.HostForbidsDomain
+                            | cookie.SecureRequiresSecure
+                            | cookie.PartitionedRequiresSecure,
+                    ),
+            ) => return Error("Partitioned must require Secure"),
     }
     let _ = cookie.validate_prefixes(b"sid", None, Some(b"/"), true, true)
         ?=> |_| string.from("valid Partitioned should pass")
@@ -403,7 +529,19 @@ pub fn cookie_samesite_and_prefixes() -> Result[(), String] {
     bad.path = Some(string.from("/sub"))
     match cookie.format_cookie(bad) {
         Error(PrefixViolation(HostRequiresRootPath)) => {},
-        _ => return Error("format_cookie must enforce __Host- path rule"),
+        Ok(..)
+            | Error(
+                cookie.Invalid(..)
+                    | cookie.TooMany
+                    | cookie.InvalidControl(..)
+                    | cookie.PrefixViolation(
+                        cookie.HostRequiresSecure
+                            | cookie.HostRequiresRootPath
+                            | cookie.HostForbidsDomain
+                            | cookie.SecureRequiresSecure
+                            | cookie.PartitionedRequiresSecure,
+                    ),
+            ) => return Error("format_cookie must enforce __Host- path rule"),
     }
     Ok(())
 }
@@ -890,7 +1028,13 @@ pub fn cookie_prefix_separation_and_malformed_precedence() -> Result[(), String]
     for (wire, want_pos) in malformed_prefixed {
         match cookie.parse_set_cookie(wire) {
             Error(Invalid(pos)) if pos == want_pos => {},
-            _ => return Error("malformed prefixed Set-Cookie offset mismatch"),
+            Ok(..)
+                | Error(
+                    cookie.Invalid(..)
+                        | cookie.TooMany
+                        | cookie.InvalidControl(..)
+                        | cookie.PrefixViolation(..),
+                ) => return Error("malformed prefixed Set-Cookie offset mismatch"),
         }
     }
 
@@ -1259,7 +1403,13 @@ pub fn jar_store_utf8_validation_precedes_storage_policy() -> Result[(), String]
     for (host, is_secure, wire, want_pos) in cases {
         match cookie.jar_store(mut j, host, "/", is_secure, 1700000000, wire) {
             Error(Invalid(pos)) if pos == want_pos => {},
-            _ => return Error("jar_store UTF-8 precedence mismatch"),
+            Ok(..)
+                | Error(
+                    cookie.Invalid(..)
+                        | cookie.TooMany
+                        | cookie.InvalidControl(..)
+                        | cookie.PrefixViolation(..),
+                ) => return Error("jar_store UTF-8 precedence mismatch"),
         }
     }
     if cookie.jar_len(j) != 0 {

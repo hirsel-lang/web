@@ -64,7 +64,7 @@ fn numbers_session(take hand: std.upgrade.Taken, take job: (u64, Work)) waits {
     )
     let joined = match channel.try_receive(gone) {
         Error(Closed) => true,
-        _ => false,
+        Ok(..) | Error(Empty | Closed) => false,
     }
     let _ = channel.try_send(work.ended, (end, joined))
 }
@@ -102,7 +102,9 @@ fn cors_route(
     let mut reply = match decision {
         PreflightAllowed(..) => std.http.response(204, list.new(), true)?,
         PreflightRejected(..) => std.http.response(403, list.new(), true)?,
-        _ => std.http.response(200, b"content", true)?,
+        cors.NotCors
+            | cors.SimpleAllowed(..)
+            | cors.SimpleRejected(..) => std.http.response(200, b"content", true)?,
     }
     cors.add_headers(mut reply, rules, decision)?
     Ok(Reply(take reply))

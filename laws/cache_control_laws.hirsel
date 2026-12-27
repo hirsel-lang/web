@@ -120,7 +120,12 @@ pub fn cache_control_rejects_malformed_inputs() -> Result[(), String] {
     for raw in bad_delta {
         match cache_control.parse(string.as_bytes(raw), 16) {
             Error(InvalidDeltaSeconds(_)) => {},
-            _ => return Error("invalid delta-seconds must fail with InvalidDeltaSeconds"),
+            Ok(..)
+                | Error(
+                    cache_control.Invalid(..)
+                        | cache_control.InvalidDeltaSeconds(..)
+                        | cache_control.TooMany,
+                ) => return Error("invalid delta-seconds must fail with InvalidDeltaSeconds"),
         }
     }
 
@@ -132,14 +137,24 @@ pub fn cache_control_rejects_malformed_inputs() -> Result[(), String] {
     for raw in bad_syntax {
         match cache_control.parse(string.as_bytes(raw), 16) {
             Error(Invalid(_)) => {},
-            _ => return Error("malformed Cache-Control syntax must fail with Invalid"),
+            Ok(..)
+                | Error(
+                    cache_control.Invalid(..)
+                        | cache_control.InvalidDeltaSeconds(..)
+                        | cache_control.TooMany,
+                ) => return Error("malformed Cache-Control syntax must fail with Invalid"),
         }
     }
 
     // Cap enforcement.
     match cache_control.parse_directives(b"public, no-store, immutable", 2) {
         Error(TooMany) => {},
-        _ => return Error("exceeding max_directives must fail with TooMany"),
+        Ok(..)
+            | Error(
+                cache_control.Invalid(..)
+                    | cache_control.InvalidDeltaSeconds(..)
+                    | cache_control.TooMany,
+            ) => return Error("exceeding max_directives must fail with TooMany"),
     }
 
     // Serializer rejects CTL injection in extension value and invalid extension names.
@@ -150,7 +165,12 @@ pub fn cache_control_rejects_malformed_inputs() -> Result[(), String] {
     )
     match cache_control.format(bad_ext) {
         Error(Invalid(_)) => {},
-        _ => return Error("CRLF in Cache-Control extension value must be rejected"),
+        Ok(..)
+            | Error(
+                cache_control.Invalid(..)
+                    | cache_control.InvalidDeltaSeconds(..)
+                    | cache_control.TooMany,
+            ) => return Error("CRLF in Cache-Control extension value must be rejected"),
     }
     let mut bad_name = cache_control.empty()
     list.push(
@@ -159,7 +179,12 @@ pub fn cache_control_rejects_malformed_inputs() -> Result[(), String] {
     )
     match cache_control.format(bad_name) {
         Error(Invalid(_)) => {},
-        _ => return Error("invalid token in extension name must be rejected"),
+        Ok(..)
+            | Error(
+                cache_control.Invalid(..)
+                    | cache_control.InvalidDeltaSeconds(..)
+                    | cache_control.TooMany,
+            ) => return Error("invalid token in extension name must be rejected"),
     }
     Ok(())
 }

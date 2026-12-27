@@ -416,7 +416,7 @@ fn free_slot(mut h: Hub) -> Option[u64] {
             None => (true, false),
             Some(place) => match channel.try_receive(place.alive) {
                 Error(Closed) => (true, place.waiting != None),
-                _ => (false, false),
+                Ok(..) | Error(Empty | Closed) => (false, false),
             },
         }
         if gone {
@@ -492,7 +492,7 @@ pub fn next(mut f: Follower) -> Result[Option[Bytes], Cut] waits {
             Ok(Some(std.http.copy_bytes(row)))
         },
         Ok(End) => Ok(None),
-        _ => Error(Cut()),
+        Ok(Event(..) | End | Broke) | Error(..) => Error(Cut()),
     }
 }
 

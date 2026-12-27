@@ -223,7 +223,20 @@ fn read_all(mut client: Client) waits {
             Ok(0) => return,
             Ok(_) => {},
             Error(TimedOut) => fail("the server left the connection open"),
-            Error(_) => return,
+            Error(
+                Denied
+                    | Refused
+                    | Unreachable
+                    | InUse
+                    | Reset
+                    | Aborted
+                    | Other(..)
+                    | Tls(..)
+                    | BoundNotListening(..)
+                    | Oversize(..)
+                    | Exhausted
+                    | NoSpace,
+            ) => return,
         }
     }
 }

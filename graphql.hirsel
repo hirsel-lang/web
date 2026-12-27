@@ -43,7 +43,14 @@ pub fn outcome(response: std.json.Json) -> Result[Outcome, Malformed] noalloc {
             },
         ),
         Some(Null) if failed => Ok(Failed),
-        Some(_) => Error(BadData),
+        Some(
+            std.json.Null
+                | std.json.False
+                | std.json.True
+                | std.json.Num(..)
+                | std.json.Str(..)
+                | std.json.Arr(..),
+        ) => Error(BadData),
         None if failed => Ok(Failed),
         None => Error(NoResult),
     }

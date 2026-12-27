@@ -52,18 +52,25 @@ pub fn etag_parse_format_and_validation() -> Result[(), String] {
     for raw in bad {
         match etag.parse(string.as_bytes(raw)) {
             Error(Invalid(_)) => {},
-            _ => return Error("malformed ETag must fail to parse"),
+            Ok(..)
+                | Error(
+                    etag.Invalid(..) | etag.TooMany,
+                ) => return Error("malformed ETag must fail to parse"),
         }
     }
 
     // Constructors validate etagc.
     match etag.strong("bad space") {
         Error(Invalid(3)) => {},
-        _ => return Error("etag.strong must reject space"),
+        Ok(..)
+            | Error(
+                etag.Invalid(..) | etag.TooMany,
+            ) => return Error("etag.strong must reject space"),
     }
     match etag.weak("bad\"quote") {
         Error(Invalid(3)) => {},
-        _ => return Error("etag.weak must reject quote"),
+        Ok(..)
+            | Error(etag.Invalid(..) | etag.TooMany) => return Error("etag.weak must reject quote"),
     }
     Ok(())
 }
@@ -164,15 +171,24 @@ pub fn etag_if_match_and_if_none_match() -> Result[(), String] {
     // Malformed lists and max_tags bound.
     match etag.parse_list(b",", 16) {
         Error(Invalid(_)) => {},
-        _ => return Error("bare comma list must be rejected"),
+        Ok(..)
+            | Error(
+                etag.Invalid(..) | etag.TooMany,
+            ) => return Error("bare comma list must be rejected"),
     }
     match etag.parse_list(b"*, \"a\"", 16) {
         Error(Invalid(_)) => {},
-        _ => return Error("wildcard mixed with tag must be rejected"),
+        Ok(..)
+            | Error(
+                etag.Invalid(..) | etag.TooMany,
+            ) => return Error("wildcard mixed with tag must be rejected"),
     }
     match etag.parse_list(b"\"a\", \"b\", \"c\"", 2) {
         Error(TooMany) => {},
-        _ => return Error("exceeding max_tags must fail with TooMany"),
+        Ok(..)
+            | Error(
+                etag.Invalid(..) | etag.TooMany,
+            ) => return Error("exceeding max_tags must fail with TooMany"),
     }
     Ok(())
 }

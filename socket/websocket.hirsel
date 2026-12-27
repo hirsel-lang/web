@@ -26,7 +26,7 @@ fn produce[S: send](take job: Source[S]) waits {
         let item = next(mut state)
         let more = match item {
             Ok(Some(_)) => true,
-            _ => false,
+            Ok(None | Some(..)) | Error(..) => false,
         }
         if let Error(_) = channel.send(out, take item) {
             return
@@ -51,7 +51,7 @@ fn send_all(mut socket: std.upgrade.Socket, c: Clock, data: Bytes, ms: u64) -> O
                 at += n
             },
             Error(TimedOut) => return Some(Slow),
-            Error(_) => return Some(Left),
+            Error(Denied | Refused | Unreachable | InUse | Reset | Aborted | Other(..) | Tls(..) | BoundNotListening(..) | Oversize(..) | Exhausted | NoSpace) => return Some(Left),
         }
     }
     None
@@ -135,7 +135,7 @@ fn listen(
                 taken += n
             },
             Error(TimedOut) => return None,
-            Error(_) => return Some(Left),
+            Error(Denied | Refused | Unreachable | InUse | Reset | Aborted | Other(..) | Tls(..) | BoundNotListening(..) | Oversize(..) | Exhausted | NoSpace) => return Some(Left),
         }
         if let Some(end) = answer(mut socket, mut line, mut decoder, input) {
             return Some(end)

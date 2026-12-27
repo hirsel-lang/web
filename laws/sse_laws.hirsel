@@ -299,7 +299,11 @@ pub fn sse_retry_overflow_and_feed_control() -> Result[(), String] {
         },
     ) {
         Error(Decode(TooLarge, 8)) => {},
-        _ => return Error("expected Decode(TooLarge, 8) on line overflow"),
+        Ok(..)
+            | Error(
+                std.sse.Decode(std.sse.Field | std.sse.Utf8 | std.sse.TooLarge, _)
+                    | std.sse.Callback(..),
+            ) => return Error("expected Decode(TooLarge, 8) on line overflow"),
     }
     Ok(())
 }
@@ -310,24 +314,39 @@ pub fn sse_encoder_injection_and_round_trip() -> Result[(), String] {
     let mut buf = sse.buffer(128)
     match sse.event(mut buf, Some("bad\nevent"), None, b"ok") {
         Error(Field) => {},
-        _ => return Error("LF in event name must fail with Field"),
+        Ok(..)
+            | Error(
+                std.sse.Field | std.sse.Utf8 | std.sse.TooLarge,
+            ) => return Error("LF in event name must fail with Field"),
     }
     match sse.event(mut buf, Some("bad\revent"), None, b"ok") {
         Error(Field) => {},
-        _ => return Error("CR in event name must fail with Field"),
+        Ok(..)
+            | Error(
+                std.sse.Field | std.sse.Utf8 | std.sse.TooLarge,
+            ) => return Error("CR in event name must fail with Field"),
     }
     match sse.event(mut buf, None, Some("id\0bad"), b"ok") {
         Error(Field) => {},
-        _ => return Error("NUL in id must fail with Field"),
+        Ok(..)
+            | Error(
+                std.sse.Field | std.sse.Utf8 | std.sse.TooLarge,
+            ) => return Error("NUL in id must fail with Field"),
     }
     match sse.event(mut buf, None, Some("id\nbad"), b"ok") {
         Error(Field) => {},
-        _ => return Error("LF in id must fail with Field"),
+        Ok(..)
+            | Error(
+                std.sse.Field | std.sse.Utf8 | std.sse.TooLarge,
+            ) => return Error("LF in id must fail with Field"),
     }
     let bad_data: Bytes = [0xff, 0xfe]
     match sse.event(mut buf, None, None, bad_data) {
         Error(Utf8) => {},
-        _ => return Error("invalid UTF-8 data must fail with Utf8"),
+        Ok(..)
+            | Error(
+                std.sse.Field | std.sse.Utf8 | std.sse.TooLarge,
+            ) => return Error("invalid UTF-8 data must fail with Utf8"),
     }
     if list.len(sse.as_bytes(buf)) != 0 {
         return Error("failed encodes must leave EventBuf unchanged")
@@ -439,7 +458,7 @@ fn run_chunked_sse(
                 },
             ) {
                 Ok(Consumed(0)) => {},
-                _ => return Error(Field),
+                Ok(std.sse.Consumed(..) | std.sse.Stopped(..)) | Error(..) => return Error(Field),
             }
         }
         at = stop
@@ -545,7 +564,11 @@ pub fn sse_streaming_chunk_equivalence_and_std_parity() -> Result[(), String] {
         },
     ) {
         Error(Decode(TooLarge, 11)) => {},
-        _ => return Error("expected TooLarge on U+FFFD expansion overflow"),
+        Ok(..)
+            | Error(
+                std.sse.Decode(std.sse.Field | std.sse.Utf8 | std.sse.TooLarge, _)
+                    | std.sse.Callback(..),
+            ) => return Error("expected TooLarge on U+FFFD expansion overflow"),
     }
     match sse.feed(
         mut cap_d,
@@ -555,7 +578,11 @@ pub fn sse_streaming_chunk_equivalence_and_std_parity() -> Result[(), String] {
         },
     ) {
         Error(Decode(TooLarge, 0)) => {},
-        _ => return Error("stopped decoder must refuse subsequent feeds"),
+        Ok(..)
+            | Error(
+                std.sse.Decode(std.sse.Field | std.sse.Utf8 | std.sse.TooLarge, _)
+                    | std.sse.Callback(..),
+            ) => return Error("stopped decoder must refuse subsequent feeds"),
     }
     Ok(())
 }
@@ -593,7 +620,10 @@ pub fn sse_encoder_exact_fit_rollback_and_head_defaults() -> Result[(), String] 
             Error(TooLarge) => if sse.as_bytes(short) != prefix {
                 return Error("TooLarge event did not roll back buffer")
             },
-            _ => return Error("expected TooLarge for exact_cap - 1"),
+            Ok(..)
+                | Error(
+                    std.sse.Field | std.sse.Utf8 | std.sse.TooLarge,
+                ) => return Error("expected TooLarge for exact_cap - 1"),
         }
         let text = sse.encode_event(name, id, body) ?=> |_| string.from("encode_event failed")
         let encoded_slice = list.slice(sse.as_bytes(exact), list.len(prefix), exact_cap)
