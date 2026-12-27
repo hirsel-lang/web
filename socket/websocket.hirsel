@@ -51,7 +51,20 @@ fn send_all(mut socket: std.upgrade.Socket, c: Clock, data: Bytes, ms: u64) -> O
                 at += n
             },
             Error(TimedOut) => return Some(Slow),
-            Error(Denied | Refused | Unreachable | InUse | Reset | Aborted | Other(..) | Tls(..) | BoundNotListening(..) | Oversize(..) | Exhausted | NoSpace) => return Some(Left),
+            Error(
+                Denied
+                    | Refused
+                    | Unreachable
+                    | InUse
+                    | Reset
+                    | Aborted
+                    | Other(..)
+                    | Tls(..)
+                    | BoundNotListening(..)
+                    | Oversize(..)
+                    | Exhausted
+                    | NoSpace,
+            ) => return Some(Left),
         }
     }
     None
@@ -135,7 +148,20 @@ fn listen(
                 taken += n
             },
             Error(TimedOut) => return None,
-            Error(Denied | Refused | Unreachable | InUse | Reset | Aborted | Other(..) | Tls(..) | BoundNotListening(..) | Oversize(..) | Exhausted | NoSpace) => return Some(Left),
+            Error(
+                Denied
+                    | Refused
+                    | Unreachable
+                    | InUse
+                    | Reset
+                    | Aborted
+                    | Other(..)
+                    | Tls(..)
+                    | BoundNotListening(..)
+                    | Oversize(..)
+                    | Exhausted
+                    | NoSpace,
+            ) => return Some(Left),
         }
         if let Some(end) = answer(mut socket, mut line, mut decoder, input) {
             return Some(end)
