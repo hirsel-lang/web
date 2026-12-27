@@ -63,4 +63,17 @@ jobs:
         hirsel.ai/web@1/sse_laws/wpt_bom_handling
         hirsel.ai/web@1/sse_laws/wpt_eventsource_encode_vectors
         hirsel.ai/web@1/sse_laws/wpt_field_parsing_comments_and_nulls
+        hirsel.ai/web@1/cache_control_laws/cache_control_utf8_quoting_and_boundaries
+        hirsel.ai/web@1/cookie_laws/cookie_differential_parity_with_std_http_cookie
+        hirsel.ai/web@1/cookie_laws/cookie_expiry_matches_http_date_across_calendar_boundaries
+        hirsel.ai/web@1/cookie_laws/cookie_max_age_saturation_and_jar_policy_invariants
+        hirsel.ai/web@1/cookie_laws/cookie_prefix_separation_and_malformed_precedence
+        hirsel.ai/web@1/cookie_laws/jar_deletion_preserves_order_and_other_paths
+        hirsel.ai/web@1/cookie_laws/jar_store_utf8_validation_precedes_storage_policy
+        hirsel.ai/web@1/cookie_laws/large_jar_orders_paths_then_creation_time
+        hirsel.ai/web@1/cookie_laws/owned_cookie_matches_byte_writer_across_attributes
+        hirsel.ai/web@1/cors_laws/cors_preflight_echoes_trimmed_names_and_preserves_error_offsets
+        hirsel.ai/web@1/sse_laws/sse_encoder_exact_fit_rollback_and_head_defaults
+        hirsel.ai/web@1/sse_laws/sse_streaming_chunk_equivalence_and_std_parity
+        hirsel.ai/web@1/sse_laws/sse_text_and_bounded_byte_encoders_agree
       floors: '{". --grant Tasks": 38}'
