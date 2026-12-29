@@ -183,7 +183,12 @@ fn trim_wsp(data: Bytes, start: u64, end: u64) -> Span noalloc {
     mk_span(lo, hi)
 }
 
-fn pair_at(data: Bytes, piece: Span, trim_name: bool, validate_wire: bool) -> Result[Pair, Error] noalloc {
+fn pair_at(
+    data: Bytes,
+    piece: Span,
+    trim_name: bool,
+    validate_wire: bool,
+) -> Result[Pair, Error] noalloc {
     let Some(eq) = list.find_byte(data, piece.start, piece.end, b'=') else {
         return Error(Invalid(piece.start))
     }
@@ -289,7 +294,6 @@ fn valid_path(data: Bytes, s: Span) -> bool noalloc {
     }
     true
 }
-
 
 fn date_delimiter(b: u8) -> bool noalloc {
     b == 9
@@ -467,7 +471,6 @@ fn cookie_date(data: Bytes, field: Span) -> Option[std.time.Timestamp] noalloc {
     }
     std.time.timestamp(civil, 0)
 }
-
 
 fn parse_set_cookie_mode(data: Bytes, relaxed_pair: bool) -> Result[SetCookie, Error] noalloc {
     check_no_ctl(data)?
@@ -781,7 +784,16 @@ pub fn write_set_cookie(
         return Error(err)
     }
     match std.http_cookie.write_set_cookie(
-        mut out, name, value, domain, path, expires, max_age, secure, http_only, same_site,
+        mut out,
+        name,
+        value,
+        domain,
+        path,
+        expires,
+        max_age,
+        secure,
+        http_only,
+        same_site,
     ) {
         Ok(()) => {
             if partitioned {
@@ -1000,12 +1012,7 @@ fn saturating_add_i64(a: i64, b: i64) -> i64 noalloc {
     }
 }
 
-fn matching_index(
-    j: CookieJar,
-    name: String,
-    domain: String,
-    path: String,
-) -> Option[u64] {
+fn matching_index(j: CookieJar, name: String, domain: String, path: String) -> Option[u64] {
     let Some(bucket) = map.get(j.by_domain, domain) else {
         return None
     }
@@ -1086,10 +1093,7 @@ fn covers_secure(
 ) -> bool noalloc {
     for key in j.domain_keys {
         let candidate_domain = view key
-        if !(
-            domain_matches(domain, candidate_domain)
-                || domain_matches(candidate_domain, domain)
-        ) {
+        if !(domain_matches(domain, candidate_domain) || domain_matches(candidate_domain, domain)) {
             continue
         }
         let Some(bucket) = map.get(j.by_domain, candidate_domain) else {
