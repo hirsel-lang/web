@@ -95,9 +95,15 @@ fn check_no_ctl(data: Bytes) -> Result[(), Error] noalloc {
 /// replacing `out`. Empty semicolon segments are ignored. Values retain any
 /// surrounding quotes. Rejects control characters and invalid tokens/octets.
 pub fn parse_cookie(mut out: List[Pair], data: Bytes, max_pairs: u64) -> Result[(), Error] {
-    check_no_ctl(data)?
-    std.http_cookie.parse_cookie(mut out, data, max_pairs) ?=> map_std_error
-    Ok(())
+    match std.http_cookie.parse_cookie(mut out, data, max_pairs) {
+        Ok(()) => Ok(()),
+        Error(e) => {
+            if let Error(control) = check_no_ctl(data) {
+                return Error(control)
+            }
+            Error(map_std_error(take e))
+        },
+    }
 }
 
 fn starts_with_ascii_ci(data: Bytes, prefix: Bytes) -> bool noalloc {
@@ -698,10 +704,14 @@ pub fn write_cookie_pair(
     name: Bytes,
     value: Bytes,
 ) -> Result[(), Error] {
-    check_no_ctl(name)?
-    check_no_ctl(value)?
-    std.http_cookie.write_cookie_pair(mut w, mut out, name, value) ?=> map_std_error
-    Ok(())
+    match std.http_cookie.write_cookie_pair(mut w, mut out, name, value) {
+        Ok(()) => Ok(()),
+        Error(e) => {
+            check_no_ctl(name)?
+            check_no_ctl(value)?
+            Error(map_std_error(take e))
+        },
+    }
 }
 
 fn check_expiry(
@@ -741,16 +751,16 @@ pub fn write_set_cookie(
     same_site: Option[SameSite],
     partitioned: bool,
 ) -> Result[(), Error] {
-    check_no_ctl(name)?
-    check_no_ctl(value)?
-    if let Some(v) = domain {
-        check_no_ctl(v)?
-    }
-    if let Some(v) = path {
-        check_no_ctl(v)?
-    }
     check_expiry(max_age, expires)?
     if let Error(err) = validate_prefixes(name, domain, path, secure, partitioned) {
+        check_no_ctl(name)?
+        check_no_ctl(value)?
+        if let Some(v) = domain {
+            check_no_ctl(v)?
+        }
+        if let Some(v) = path {
+            check_no_ctl(v)?
+        }
         let mut probe: Bytes = list.new()
         let mut w = std.http_cookie.cookie_writer()
         std.http_cookie.write_cookie_pair(mut w, mut probe, name, value) ?=> map_std_error
@@ -770,23 +780,27 @@ pub fn write_set_cookie(
             ?=> map_std_error
         return Error(err)
     }
-    std.http_cookie.write_set_cookie(
-        mut out,
-        name,
-        value,
-        domain,
-        path,
-        expires,
-        max_age,
-        secure,
-        http_only,
-        same_site,
-    )
-        ?=> map_std_error
-    if partitioned {
-        list.append(mut out, b"; Partitioned")
+    match std.http_cookie.write_set_cookie(
+        mut out, name, value, domain, path, expires, max_age, secure, http_only, same_site,
+    ) {
+        Ok(()) => {
+            if partitioned {
+                list.append(mut out, b"; Partitioned")
+            }
+            Ok(())
+        },
+        Error(e) => {
+            check_no_ctl(name)?
+            check_no_ctl(value)?
+            if let Some(v) = domain {
+                check_no_ctl(v)?
+            }
+            if let Some(v) = path {
+                check_no_ctl(v)?
+            }
+            Error(map_std_error(take e))
+        },
     }
-    Ok(())
 }
 
 /// Formats an owned `Cookie` into a `Set-Cookie` header string.
