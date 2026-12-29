@@ -756,6 +756,22 @@ fn segment_end(data: Bytes, at: u64, n: u64) -> u64 noalloc {
     }
 }
 
+const PATH_ATTR: u64 = 1
+
+const SECURE_ATTR: u64 = 2
+
+const HTTP_ONLY_ATTR: u64 = 3
+
+const SAME_SITE_ATTR: u64 = 4
+
+const EXPIRES_ATTR: u64 = 5
+
+const MAX_AGE_ATTR: u64 = 6
+
+const DOMAIN_ATTR: u64 = 7
+
+const PARTITIONED_ATTR: u64 = 8
+
 fn parse_set_cookie_attrs(
     data: Bytes,
     from: u64,
@@ -782,26 +798,27 @@ fn parse_set_cookie_attrs(
         if n - at < 4 {
             break
         }
-        // The first and the last four letters tell the names apart.
+        // The first and the last four letters tell the names apart. Choosing by number
+        // below takes fewer steps than comparing the letters again.
         let head = fold4(data, at)
-        let (len, last): (u64, u32) = if head == PATH {
-            (4, PATH)
+        let (attr, len, last): (u64, u64, u32) = if head == PATH {
+            (PATH_ATTR, 4, PATH)
         } else if head == SECU {
-            (6, CURE)
+            (SECURE_ATTR, 6, CURE)
         } else if head == HTTP {
-            (8, ONLY)
+            (HTTP_ONLY_ATTR, 8, ONLY)
         } else if head == SAME {
-            (8, SITE)
+            (SAME_SITE_ATTR, 8, SITE)
         } else if head == EXPI {
-            (7, IRES)
+            (EXPIRES_ATTR, 7, IRES)
         } else if head == MAX {
-            (7, AGE)
+            (MAX_AGE_ATTR, 7, AGE)
         } else if head == DOMA {
-            (6, MAIN)
+            (DOMAIN_ATTR, 6, MAIN)
         } else if head == PART {
-            (11, ONED)
+            (PARTITIONED_ATTR, 11, ONED)
         } else {
-            (0, 0)
+            (0, 0, 0)
         }
         let name_end = at + len
         if len == 0 || name_end > n || fold4(data, name_end - 4) != last {
@@ -821,7 +838,7 @@ fn parse_set_cookie_attrs(
         }
         next = semi + 1
         let field = mk_span(start, trim_ows_end(data, start, semi))
-        if head == PATH {
+        if attr == PATH_ATTR {
             path = if start < semi
                 && data[start] == b'/'
                 && (printable || valid_path_slice(data, start, field.end)) {
@@ -829,23 +846,23 @@ fn parse_set_cookie_attrs(
             } else {
                 None
             }
-        } else if head == SECU {
+        } else if attr == SECURE_ATTR {
             secure = true
-        } else if head == HTTP {
+        } else if attr == HTTP_ONLY_ATTR {
             http_only = true
-        } else if head == SAME {
+        } else if attr == SAME_SITE_ATTR {
             if let Some(site) = same_site_value(data, field) {
                 same_site = Some(site)
             }
-        } else if head == EXPI {
+        } else if attr == EXPIRES_ATTR {
             if let Some(stamp) = cookie_date(data, field) {
                 expires = Some(stamp)
             }
-        } else if head == MAX {
+        } else if attr == MAX_AGE_ATTR {
             if let Some(seconds) = parse_max_age_saturating(data, field) {
                 max_age = Some(seconds)
             }
-        } else if head == DOMA {
+        } else if attr == DOMAIN_ATTR {
             let own = if start < semi && data[start] == b'.' {
                 start + 1
             } else {
@@ -854,7 +871,7 @@ fn parse_set_cookie_attrs(
             if own < field.end {
                 domain = Some(mk_span(own, field.end))
             }
-        } else if fold4(data, at + 4) == ITIO {
+        } else if attr == PARTITIONED_ATTR && fold4(data, at + 4) == ITIO {
             partitioned = true
         }
     }
@@ -1520,7 +1537,13 @@ fn store_entry(
         }
         return false
     }
-    let mut buf = string.new()
+    let name_end = string.byte_len(name)
+    let val_end = name_end + string.byte_len(value)
+    let mut buf = if same {
+        string.new()
+    } else {
+        string.with_capacity(val_end + string.byte_len(path))
+    }
     let mut seq = j.next_seq
     if same {
         if j.buckets[bi].cookies[at].secure {
@@ -1536,9 +1559,6 @@ fn store_entry(
     if sc.secure {
         j.secure_count += 1
     }
-    let name_end = string.byte_len(name)
-    let val_end = name_end + string.byte_len(value)
-    string.reserve(mut buf, val_end + string.byte_len(path))
     string.push(mut buf, name)
     string.push(mut buf, value)
     string.push(mut buf, path)
