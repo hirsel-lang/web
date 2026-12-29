@@ -525,8 +525,8 @@ pub fn cookie_samesite_and_prefixes() -> Result[(), String] {
 
     // format_cookie enforces prefix validation too.
     let mut bad = cookie.new_cookie("__Host-token", "xyz")
-    bad.secure = true
-    bad.path = Some(string.from("/sub"))
+    cookie.set_cookie_secure(mut bad, true)
+    cookie.set_cookie_path(mut bad, Some(string.from("/sub")))
     match cookie.format_cookie(bad) {
         Error(PrefixViolation(HostRequiresRootPath)) => {},
         Ok(..)
@@ -882,27 +882,27 @@ pub fn insecure_origins_cannot_cover_secure_cookies() -> Result[(), String] {
 pub fn owned_cookie_matches_byte_writer_across_attributes() -> Result[(), String] {
     for mask in 0u64 .. 128 {
         let mut c = cookie.new_cookie("id", "token")
-        c.secure = true
-        c.http_only = mask & 1 != 0
-        c.partitioned = mask & 2 != 0
+        cookie.set_cookie_secure(mut c, true)
+        cookie.set_cookie_http_only(mut c, mask & 1 != 0)
+        cookie.set_cookie_partitioned(mut c, mask & 2 != 0)
         if mask & 4 != 0 {
-            c.max_age = Some(9223372036854775807)
+            cookie.set_cookie_max_age(mut c, Some(9223372036854775807))
         }
         if mask & 8 != 0 {
-            c.expires = std.time.from_unix(784111777, 0)
+            cookie.set_cookie_expires(mut c, std.time.from_unix(784111777, 0))
         }
         let mut domain: Option[Bytes] = None
         let mut path: Option[Bytes] = None
         if mask & 16 != 0 {
-            c.domain = Some("example.org")
+            cookie.set_cookie_domain(mut c, Some("example.org"))
             domain = Some(b"example.org")
         }
         if mask & 32 != 0 {
-            c.path = Some("/a/b")
+            cookie.set_cookie_path(mut c, Some("/a/b"))
             path = Some(b"/a/b")
         }
         if mask & 64 != 0 {
-            c.same_site = Some(Strict)
+            cookie.set_cookie_same_site(mut c, Some(Strict))
         }
         let mut expected: Bytes = list.new()
         cookie.write_set_cookie(
@@ -911,12 +911,12 @@ pub fn owned_cookie_matches_byte_writer_across_attributes() -> Result[(), String
             b"token",
             domain,
             path,
-            c.expires,
-            c.max_age,
-            c.secure,
-            c.http_only,
-            c.same_site,
-            c.partitioned,
+            cookie.cookie_expires(c),
+            cookie.cookie_max_age(c),
+            cookie.cookie_secure(c),
+            cookie.cookie_http_only(c),
+            cookie.cookie_same_site(c),
+            cookie.cookie_partitioned(c),
         )
             ?=> |_| "write cookie"
         let formatted = cookie.format_cookie(c) ?=> |_| "format cookie"
@@ -942,7 +942,7 @@ pub fn cookie_expiry_matches_http_date_across_calendar_boundaries() -> Result[()
                 let civil = option.unwrap(std.time.at(date, month, day, 7, 0))
                 let stamp = option.unwrap(std.time.timestamp(civil, 0))
                 let mut c = cookie.new_cookie("id", "v")
-                c.expires = Some(stamp)
+                cookie.set_cookie_expires(mut c, Some(stamp))
                 if year < 1601 {
                     if cookie.format_cookie(c) != Error(Invalid(0)) {
                         return Error("pre-1601 expiry")
@@ -1414,6 +1414,642 @@ pub fn jar_store_utf8_validation_precedes_storage_policy() -> Result[(), String]
     }
     if cookie.jar_len(j) != 0 {
         return Error("rejected non-UTF-8 cookies must not mutate jar")
+    }
+    Ok(())
+}
+
+type ModelCookie {
+    name: String,
+    value: String,
+    domain: String,
+    path: String,
+    host_only: bool,
+    secure: bool,
+    expiry: Option[i64],
+    seq: u64,
+}
+
+fn model_ascii_lower(s: String) -> String {
+    let mut out = string.from(s)
+    string.make_ascii_lower(mut out)
+    take out
+}
+
+fn model_default_path(req_path: String) -> String {
+    let b = string.as_bytes(req_path)
+    let n = list.len(b)
+    if n == 0 || b[0] != b'/' {
+        return string.from("/")
+    }
+    let mut last_slash: u64 = 0
+    for i in 1u64 .. n {
+        if b[i] == b'/' {
+            last_slash = i
+        }
+    }
+    if last_slash == 0 {
+        string.from("/")
+    } else {
+        string.from(string.slice(req_path, 0, last_slash))
+    }
+}
+
+fn model_domain_matches(host: String, dom: String, host_only: bool) -> bool {
+    if host == dom {
+        return true
+    }
+    if host_only {
+        return false
+    }
+    let hb = string.as_bytes(host)
+    let db = string.as_bytes(dom)
+    let hn = list.len(hb)
+    let dn = list.len(db)
+    if hn <= dn {
+        return false
+    }
+    let off = hn - dn
+    if hb[off - 1] != b'.' {
+        return false
+    }
+    list.slice(hb, off, hn) == db
+}
+
+fn model_path_matches(req_path: String, cookie_path: String) -> bool {
+    if req_path == cookie_path {
+        return true
+    }
+    let rb = string.as_bytes(req_path)
+    let cb = string.as_bytes(cookie_path)
+    let rn = list.len(rb)
+    let cn = list.len(cb)
+    if rn < cn || list.slice(rb, 0, cn) != cb {
+        return false
+    }
+    cb[cn - 1] == b'/' || (rn > cn && rb[cn] == b'/')
+}
+
+fn model_prune(mut entries: List[ModelCookie], now: i64) {
+    let mut i: u64 = 0
+    while i < list.len(entries) {
+        let expired = match entries[i].expiry {
+            Some(exp) => exp <= now,
+            None => false,
+        }
+        if expired {
+            let _ = list.remove(mut entries, i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+fn model_distinct_domains(entries: List[ModelCookie]) -> u64 {
+    let mut seen: List[String] = list.new()
+    for e in entries {
+        let mut found = false
+        for s in seen {
+            if s == e.domain {
+                found = true
+                break
+            }
+        }
+        if !found {
+            let _ = list.push(mut seen, string.from(e.domain))
+        }
+    }
+    list.len(seen)
+}
+
+fn model_match(
+    entries: List[ModelCookie],
+    host: String,
+    req_path: String,
+    is_secure: bool,
+    now: i64,
+) -> List[(String, String)] {
+    let lhost = model_ascii_lower(host)
+    let mut matched: List[ModelCookie] = list.new()
+    for e in entries {
+        let expired = match e.expiry {
+            Some(exp) => exp <= now,
+            None => false,
+        }
+        if expired {
+            continue
+        }
+        if e.secure && !is_secure {
+            continue
+        }
+        if !model_domain_matches(lhost, e.domain, e.host_only) {
+            continue
+        }
+        if !model_path_matches(req_path, e.path) {
+            continue
+        }
+        let _ = list.push(
+            mut matched,
+            ModelCookie(
+                name: string.from(e.name),
+                value: string.from(e.value),
+                domain: string.from(e.domain),
+                path: string.from(e.path),
+                host_only: e.host_only,
+                secure: e.secure,
+                expiry: e.expiry,
+                seq: e.seq,
+            ),
+        )
+    }
+    // Sort by path byte_len DESC, then creation seq ASC.
+    let mlen = list.len(matched)
+    for i in 1u64 .. mlen {
+        let mut j = i
+        while j > 0 {
+            let plen_a = string.byte_len(matched[j - 1].path)
+            let plen_b = string.byte_len(matched[j].path)
+            let swap_needed = plen_a < plen_b
+                || (plen_a == plen_b && matched[j - 1].seq > matched[j].seq)
+            if !swap_needed {
+                break
+            }
+            list.swap(mut matched, j - 1, j)
+            j -= 1
+        }
+    }
+    let mut out: List[(String, String)] = list.new()
+    for e in matched {
+        let _ = list.push(mut out, (string.from(e.name), string.from(e.value)))
+    }
+    out
+}
+
+fn model_store(
+    mut entries: List[ModelCookie],
+    mut seq: u64,
+    req_host: String,
+    req_path: String,
+    is_secure: bool,
+    now: i64,
+    wire: Bytes,
+) -> Result[bool, cookie.Error] {
+    let sc = cookie.parse_set_cookie(wire)?
+    let name = result.unwrap(string.from_utf8(clone(list.slice(wire, sc.name.start, sc.name.end))))
+    let value = result
+        .unwrap(string.from_utf8(clone(list.slice(wire, sc.value.start, sc.value.end))))
+    let lhost = model_ascii_lower(req_host)
+    if sc.secure && !is_secure {
+        return Ok(false)
+    }
+    let has_domain = sc.domain != None
+    let (domain, host_only) = match sc.domain {
+        Some(ds) => {
+            let d = model_ascii_lower(result
+                .unwrap(string.from_utf8(clone(list.slice(wire, ds.start, ds.end)))))
+            if lhost == "127.0.0.1" {
+                if d != lhost {
+                    return Ok(false)
+                }
+                (d, true)
+            } else {
+                if !model_domain_matches(lhost, d, false) {
+                    return Ok(false)
+                }
+                (d, false)
+            }
+        },
+        None => (string.from(lhost), true),
+    }
+    let path = match sc.path {
+        Some(ps) => result.unwrap(string.from_utf8(clone(list.slice(wire, ps.start, ps.end)))),
+        None => model_default_path(req_path),
+    }
+    let path_is_root = sc.path != None && path == "/"
+    if string.starts_with(name, "__Host-") {
+        if !sc.secure || has_domain || !path_is_root {
+            return Ok(false)
+        }
+    } else if string.starts_with(name, "__Secure-") {
+        if !sc.secure {
+            return Ok(false)
+        }
+    }
+    let expiry: Option[i64] = match sc.max_age {
+        Some(ma) => if ma <= 0 {
+            Some(now - 1)
+        } else {
+            Some(now + ma)
+        },
+        None => match sc.expires {
+            Some(ts) => Some(std.time.unix_secs(ts)),
+            None => None,
+        },
+    }
+    // Check insecure origin overwriting/shadowing existing secure cookie (RFC 6265bis §5.7).
+    if !is_secure {
+        for e in entries {
+            let live = match e.expiry {
+                Some(exp) => exp > now,
+                None => true,
+            }
+            if live && e.secure && e.name == name {
+                let dom_overlap = model_domain_matches(domain, e.domain, false)
+                    || model_domain_matches(e.domain, domain, false)
+                let path_overlap = model_path_matches(path, e.path)
+                if dom_overlap && path_overlap {
+                    return Ok(false)
+                }
+            }
+        }
+    }
+    let mut replaced_seq: Option[u64] = None
+    let mut idx: u64 = 0
+    while idx < list.len(entries) {
+        if entries[idx].name == name && entries[idx].domain == domain && entries[idx].path == path {
+            replaced_seq = Some(entries[idx].seq)
+            let _ = list.remove(mut entries, idx)
+        } else {
+            idx += 1
+        }
+    }
+    let expired_now = match expiry {
+        Some(exp) => exp <= now,
+        None => false,
+    }
+    if expired_now {
+        return Ok(false)
+    }
+    let use_seq = match replaced_seq {
+        Some(s) => s,
+        None => {
+            let s = seq
+            seq += 1
+            s
+        },
+    }
+    let _ = list.push(
+        mut entries,
+        ModelCookie(
+            name: take name,
+            value: take value,
+            domain: take domain,
+            path: take path,
+            host_only: host_only,
+            secure: sc.secure,
+            expiry: expiry,
+            seq: use_seq,
+        ),
+    )
+    Ok(true)
+}
+
+@test
+pub fn jar_matches_rfc_list_model_across_random_sequences() -> Result[(), String] {
+    let hosts: List[
+        String,
+    ] = [
+        "example.com",
+        "a.example.com",
+        "b.a.example.com",
+        "sub.example.com",
+        "other.test",
+        "127.0.0.1",
+        "LOCAL.EXAMPLE.COM",
+        "deep.sub.a.example.com",
+    ]
+    let paths: List[String] = ["/", "/a", "/a/b", "/a/bc", "/app/v1", "/other"]
+    let names: List[
+        String,
+    ] = ["sid", "prefs", "theme", "tok", "lang", "ab", "__Host-s", "__Secure-t"]
+    let dom_attrs: List[
+        String,
+    ] = [
+        "",
+        "; Domain=example.com",
+        "; Domain=.EXAMPLE.COM",
+        "; Domain=a.example.com",
+        "; Domain=other.test",
+        "; Domain=127.0.0.1",
+    ]
+    let path_attrs: List[String] = ["", "; Path=/", "; Path=/a", "; Path=/a/b", "; Path=/app"]
+    let mut j = cookie.jar()
+    let mut model: List[ModelCookie] = list.new()
+    let mut model_seq: u64 = 0
+    let mut rng: u64 = 0x9e3779b97f4a7c15
+    let mut now: i64 = 1700000000
+    for step in 0u64 .. 1200 {
+        rng = int.wrapping_add(int.wrapping_mul(rng, 6364136223846793005), 1442695040888963407)
+        let host = hosts[(rng >> 32) % list.len(hosts)]
+        let path = paths[(rng >> 36) % list.len(paths)]
+        let is_secure = ((rng >> 40) & 1) == 1
+        let action = (rng >> 41) % 10
+        if action == 0 {
+            now += int.narrow(1 + ((rng >> 46) % 25))
+            cookie.jar_prune(mut j, now)
+            model_prune(mut model, now)
+        } else {
+            let nm = names[(rng >> 46) % list.len(names)]
+            let val = "v\(step)"
+            let dom_a = dom_attrs[(rng >> 50) % list.len(dom_attrs)]
+            let path_a = path_attrs[(rng >> 54) % list.len(path_attrs)]
+            let sec_a = if ((rng >> 58) & 1) == 1 {
+                "; Secure"
+            } else {
+                ""
+            }
+            let exp_a = match (rng >> 59) % 5 {
+                0 => "",
+                1 => "; Max-Age=0",
+                2 => "; Max-Age=15",
+                3 => "; Max-Age=60",
+                _ => "; Max-Age=-1",
+            }
+            let wire_s = "\(nm)=\(val)\(dom_a)\(path_a)\(sec_a)\(exp_a)"
+            let wire = clone(string.as_bytes(wire_s))
+            let r_jar = cookie.jar_store(mut j, host, path, is_secure, now, wire)
+            let r_mod = model_store(mut model, mut model_seq, host, path, is_secure, now, wire)
+            if r_jar != r_mod {
+                return Error("jar_store disagreed with list model at step \(step): \(wire_s)")
+            }
+        }
+        if step % 3 == 0 {
+            cookie.jar_prune(mut j, now)
+            model_prune(mut model, now)
+            if cookie.jar_len(j) != list.len(model) {
+                return Error("jar_len mismatch at step \(step)")
+            }
+            if cookie.jar_domain_count(j) != model_distinct_domains(model) {
+                return Error("jar_domain_count leaked or diverged at step \(step)")
+            }
+        }
+        let qh = hosts[(rng >> 12) % list.len(hosts)]
+        let qp = paths[(rng >> 16) % list.len(paths)]
+        let qs = ((rng >> 20) & 1) == 1
+        let want = model_match(model, qh, qp, qs, now)
+        let got = cookie.jar_match(j, qh, qp, qs, now)
+        if got != want {
+            return Error("jar_match disagreed with list model at step \(step)")
+        }
+        let m = cookie.jar_matches(j, qh, qp, qs, now)
+        if cookie.jar_matches_len(m) != list.len(want) {
+            return Error("jar_matches_len disagreed at step \(step)")
+        }
+        for i in 0u64 .. list.len(want) {
+            let (gn, gv) = cookie.jar_match_pair(j, m, i)
+            if gn != want[i].0 || gv != want[i].1 {
+                return Error("jar_match_pair disagreed at step \(step)")
+            }
+        }
+        let mut want_hdr = string.from("")
+        for i in 0u64 .. list.len(want) {
+            if i > 0 {
+                string.push(mut want_hdr, "; ")
+            }
+            string.push(mut want_hdr, want[i].0)
+            string.push(mut want_hdr, "=")
+            string.push(mut want_hdr, want[i].1)
+        }
+        let got_hdr = cookie.jar_cookie_header(j, qh, qp, qs, now)
+        if got_hdr != want_hdr {
+            return Error("jar_cookie_header disagreed at step \(step)")
+        }
+    }
+    // Advance clock past all finite expiries and delete remaining session cookies.
+    now += 10000
+    cookie.jar_prune(mut j, now)
+    model_prune(mut model, now)
+    if cookie.jar_len(j) != list.len(model)
+        || cookie.jar_domain_count(j) != model_distinct_domains(model) {
+        return Error("post-expiry prune count or domain_count mismatch")
+    }
+    for e in model {
+        let dom_part = if e.host_only {
+            ""
+        } else {
+            "; Domain=\(e.domain)"
+        }
+        let sec_part = if e.secure {
+            "; Secure"
+        } else {
+            ""
+        }
+        let wire_s = "\(e.name)=; Path=\(e.path)\(dom_part)\(sec_part); Max-Age=0"
+        let _ = cookie.jar_store(mut j, e.domain, e.path, true, now, clone(string.as_bytes(wire_s)))
+            ?=> |_| string.from("cleanup delete failed")
+    }
+    if cookie.jar_len(j) != 0 || cookie.jar_domain_count(j) != 0 {
+        return Error("jar did not return to 0 cookies and 0 domain buckets after full deletion")
+    }
+    Ok(())
+}
+
+@test
+pub fn simd_boundaries_and_imf_date_fast_path() -> Result[(), String] {
+    // 1. Test scan_cookie_octets and check_no_ctl_and_ascii_from across every SIMD width boundary.
+    let lens: List[u64] = [0, 1, 7, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 96, 256]
+    let bad_octets: List[u8] = [b'"', b',', b';', b'\\', b' ', 0x7f, 0x80, 0x1f]
+    let ctls: List[u8] = [0x00, 0x01, 0x08, 0x0a, 0x0d, 0x1f, 0x7f]
+    for vlen in lens {
+        let mut hdr: Bytes = b"k="
+        for _ in 0u64 .. vlen {
+            let _ = list.push(mut hdr, b'a')
+        }
+        let sc = cookie.parse_set_cookie(hdr)
+            ?=> |_| string.from("valid boundary value failed parse_set_cookie")
+        if sc.value.end - sc.value.start != vlen {
+            return Error("boundary value length mismatch")
+        }
+        // Inject each forbidden cookie-octet near start, middle, and tail of value.
+        if vlen > 0 {
+            let positions: List[u64] = [0, vlen / 2, vlen - 1]
+            for pos in positions {
+                for bad in bad_octets {
+                    if bad == b';' || bad == b' ' {
+                        continue
+                    }
+                    let mut mut_hdr = clone(hdr)
+                    mut_hdr[2 + pos] = bad
+                    let got = cookie.parse_set_cookie(mut_hdr)
+                    let is_ctl = bad <= 8 || (bad >= 10 && bad <= 31) || bad == 127
+                    if is_ctl {
+                        match got {
+                            Error(InvalidControl(gp)) if gp == 2 + pos => {},
+                            Ok(..)
+                                | Error(
+                                    cookie.Invalid(..)
+                                        | cookie.TooMany
+                                        | cookie.InvalidControl(..)
+                                        | cookie.PrefixViolation(..),
+                                ) => return Error(
+                                "boundary CTL error mismatch at len \(vlen) pos \(pos)",
+                            ),
+                        }
+                    } else {
+                        let want = std.http_cookie.parse_set_cookie(mut_hdr)
+                        let got_pos = match got {
+                            Error(Invalid(gp)) => Some(gp),
+                            Ok(..)
+                                | Error(
+                                    cookie.TooMany
+                                        | cookie.InvalidControl(..)
+                                        | cookie.PrefixViolation(..),
+                                ) => None,
+                        }
+                        let want_pos = match want {
+                            Error(Invalid(wp)) => Some(wp),
+                            Ok(..) | Error(std.http_cookie.TooMany) => None,
+                        }
+                        if got_pos == None || got_pos != want_pos {
+                            return Error(
+                                "boundary bad-octet error mismatch at len \(vlen) pos \(pos)",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        // Inject CTLs and HTAB inside an attribute tail of length `vlen`.
+        let mut attr_hdr: Bytes = b"k=v; X="
+        for _ in 0u64 .. vlen {
+            let _ = list.push(mut attr_hdr, b'z')
+        }
+        let _ = cookie.parse_set_cookie(attr_hdr) ?=> |_| string.from("valid boundary attr failed")
+        if vlen > 0 {
+            let positions: List[u64] = [0, vlen / 2, vlen - 1]
+            for pos in positions {
+                // HTAB must be accepted (triggers slow fallback in check_no_ctl_and_ascii_from).
+                let mut tab_hdr = clone(attr_hdr)
+                tab_hdr[7 + pos] = 9
+                let _ = cookie.parse_set_cookie(tab_hdr)
+                    ?=> |_| string.from("HTAB in attr must be accepted")
+                // High byte >= 0x80 must be accepted in ignored attr, and CTL after it must report exact CTL pos.
+                let mut hi_hdr = clone(attr_hdr)
+                hi_hdr[7 + pos] = 0xc3
+                let _ = cookie.parse_set_cookie(hi_hdr)
+                    ?=> |_| string.from("high byte in ignored attr must be accepted")
+                if pos + 1 < vlen {
+                    hi_hdr[7 + pos + 1] = 0x07
+                    match cookie.parse_set_cookie(hi_hdr) {
+                        Error(InvalidControl(p)) if p == 7 + pos + 1 => {},
+                        Ok(..)
+                            | Error(
+                                cookie.Invalid(..)
+                                    | cookie.TooMany
+                                    | cookie.InvalidControl(..)
+                                    | cookie.PrefixViolation(..),
+                            ) => return Error("CTL after non-ASCII byte reported wrong offset"),
+                    }
+                }
+                for ctl in ctls {
+                    let mut c_hdr = clone(attr_hdr)
+                    c_hdr[7 + pos] = ctl
+                    match cookie.parse_set_cookie(c_hdr) {
+                        Error(InvalidControl(p)) if p == 7 + pos => {},
+                        Ok(..)
+                            | Error(
+                                cookie.Invalid(..)
+                                    | cookie.TooMany
+                                    | cookie.InvalidControl(..)
+                                    | cookie.PrefixViolation(..),
+                            ) => return Error("CTL in attr reported wrong offset"),
+                    }
+                }
+            }
+        }
+    }
+    // 2. Test IMF-fixdate 29-byte fast path and fallback parity with std.http_cookie.
+    let dates: List[
+        String,
+    ] = [
+        "Sun, 06 Nov 1994 08:49:37 GMT",
+        "Mon, 01 Jan 1601 00:00:00 GMT",
+        "Sun, 31 Dec 1600 23:59:59 GMT",
+        "Thu, 29 Feb 2024 12:34:56 GMT",
+        "Wed, 29 Feb 2023 12:34:56 GMT",
+        "Fri, 31 Dec 9999 23:59:59 GMT",
+        "Tue, 15 Mar 2033 01:02:03 GMT",
+        "Wed, 16 Apr 2033 04:05:06 GMT",
+        "Thu, 17 May 2033 07:08:09 GMT",
+        "Fri, 18 Jun 2033 10:11:12 GMT",
+        "Sat, 19 Jul 2033 13:14:15 GMT",
+        "Sun, 20 Aug 2033 16:17:18 GMT",
+        "Mon, 21 Sep 2033 19:20:21 GMT",
+        "Tue, 22 Oct 2033 22:23:24 GMT",
+        "Wed, 23 Nov 2033 00:00:01 GMT",
+        "Thu, 24 Dec 2033 23:59:58 GMT",
+        "Sun, 06 Nov 1994 24:00:00 GMT",
+        "Sun, 06 Nov 1994 08:60:00 GMT",
+        "Sun, 06 Nov 1994 08:49:60 GMT",
+        "Sun, 00 Nov 1994 08:49:37 GMT",
+        "Sun, 06 Xxx 1994 08:49:37 GMT",
+        "Sunday, 06-Nov-94 08:49:37 GMT",
+        "Sun Nov  6 08:49:37 1994",
+    ]
+    for d in dates {
+        let wire = clone(string.as_bytes("k=v; Expires=\(d)"))
+        let got = cookie.parse_set_cookie(wire) ?=> |_| string.from("date parse failed")
+        let want = std.http_cookie.parse_set_cookie(wire)
+            ?=> |_| string.from("std date parse failed")
+        if got.expires != want.expires {
+            return Error("Expires disagreed with std.http_cookie for \(d)")
+        }
+    }
+    Ok(())
+}
+
+@test
+pub fn owned_cookie_api_and_batch_writer_rollback() -> Result[(), String] {
+    // Uppercase domain must be lowercased in owned Cookie.
+    let c1 = cookie
+        .parse_set_cookie_owned(string.as_bytes(
+        "sid=abc; Domain=Sub.EXAMPLE.COM; Path=/app; Secure; HttpOnly; SameSite=Strict; Partitioned",
+    ))
+        ?=> |_| string.from("owned parse uppercase domain failed")
+    if cookie.cookie_name(c1) != "sid"
+        || cookie.cookie_value(c1) != "abc"
+        || cookie.cookie_domain(c1) != Some("sub.example.com")
+        || cookie.cookie_path(c1) != Some("/app")
+        || !cookie.cookie_secure(c1)
+        || !cookie.cookie_http_only(c1)
+        || cookie.cookie_same_site(c1) != Some(Strict)
+        || !cookie.cookie_partitioned(c1) {
+        return Error("owned Cookie getters mismatch on uppercase domain")
+    }
+    // Non-UTF-8 byte in an ignored attribute must still succeed via packed fallback.
+    let c2 = cookie.parse_set_cookie_owned(b"sid=abc; Domain=example.com; Path=/; Ign=\xff")
+        ?=> |_| string.from("owned parse with non-UTF-8 ignored attr failed")
+    if cookie.cookie_name(c2) != "sid"
+        || cookie.cookie_value(c2) != "abc"
+        || cookie.cookie_domain(c2) != Some("example.com")
+        || cookie.cookie_path(c2) != Some("/") {
+        return Error("owned Cookie packed fallback getters mismatch")
+    }
+    // Batch writer atomic rollback on invalid later pair.
+    let mut out: Bytes = b"pre=0"
+    let mut w = cookie.cookie_writer()
+    let _ = cookie.write_cookie_pair(mut w, mut out, b"first", b"1")
+        ?=> |_| string.from("first write failed")
+    let snap = clone(out)
+    let bad_pairs: List[(Bytes, Bytes)] = [(b"ok", b"good"), (b"bad", b"semi;colon")]
+    match cookie.write_cookie_pairs(mut w, mut out, bad_pairs) {
+        Error(Invalid(0)) => {},
+        Ok(..)
+            | Error(
+                cookie.Invalid(..)
+                    | cookie.TooMany
+                    | cookie.InvalidControl(..)
+                    | cookie.PrefixViolation(..),
+            ) => return Error("expected Invalid(0) from write_cookie_pairs"),
+    }
+    if out != snap {
+        return Error("write_cookie_pairs did not roll back out on error")
+    }
+    // After failed batch, writer state must remain valid and append cleanly.
+    let good_pairs: List[(Bytes, Bytes)] = [(b"a", b"1"), (b"b", b"two")]
+    let _ = cookie.write_cookie_pairs(mut w, mut out, good_pairs)
+        ?=> |_| string.from("good write_cookie_pairs failed")
+    if out != string.as_bytes("pre=0first=1; a=1; b=two") {
+        return Error("write_cookie_pairs output mismatch after rollback")
     }
     Ok(())
 }

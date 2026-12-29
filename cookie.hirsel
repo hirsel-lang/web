@@ -1,6 +1,5 @@
 //! RFC 6265 and RFC 6265bis HTTP Cookie and Set-Cookie parsing, serialization,
-//! prefix validation, and pure deterministic CookieJar matching, layered on
-//! `std.http_cookie`.
+//! prefix validation, and pure deterministic CookieJar matching.
 
 pub type Span = std.http1.Span
 
@@ -30,28 +29,80 @@ pub type SetCookie {
     partitioned: bool,
 }
 
-pub type Cookie: send {
-    name: String,
-    value: String,
+/// Owned RFC 6265 / 6265bis cookie value backed by a single UTF-8 buffer.
+pub opaque type Cookie: send {
+    buf: String,
+    name_start: u64,
+    name_end: u64,
+    val_start: u64,
+    val_end: u64,
+    dom_start: u64,
+    dom_end: u64,
+    path_start: u64,
+    path_end: u64,
+    flags: u8,
     expires: Option[std.time.Timestamp],
     max_age: Option[i64],
-    domain: Option[String],
-    path: Option[String],
+}
+
+const CF_DOMAIN: u8 = 1
+
+const CF_PATH: u8 = 2
+
+const CF_SECURE: u8 = 4
+
+const CF_HTTP_ONLY: u8 = 8
+
+const CF_PARTITIONED: u8 = 16
+
+const CF_SS_SHIFT: u8 = 5
+
+const CF_SS_MASK: u8 = 96
+
+fn pack_cookie_flags(
+    has_domain: bool,
+    has_path: bool,
     secure: bool,
     http_only: bool,
     same_site: Option[SameSite],
     partitioned: bool,
+) -> u8 noalloc {
+    let mut f: u8 = 0
+    if has_domain {
+        f = f | CF_DOMAIN
+    }
+    if has_path {
+        f = f | CF_PATH
+    }
+    if secure {
+        f = f | CF_SECURE
+    }
+    if http_only {
+        f = f | CF_HTTP_ONLY
+    }
+    if partitioned {
+        f = f | CF_PARTITIONED
+    }
+    let ss: u8 = match same_site {
+        None => 0,
+        Some(Lax) => 32,
+        Some(Strict) => 64,
+        Some(SameSiteNone) => 96,
+    }
+    f | ss
 }
 
 /// Delimiter state for a Cookie request field. The first pair omits `; `.
-pub type CookieWriter = std.http_cookie.CookieWriter
+pub opaque type CookieWriter {
+    started: bool,
+}
 
 type StoredCookie: send {
-    name: String,
-    value: String,
-    domain: String,
+    buf: String,
+    name_end: u64,
+    val_end: u64,
+    path_len: u64,
     host_only: bool,
-    path: String,
     secure: bool,
     http_only: bool,
     same_site: Option[SameSite],
@@ -60,63 +111,78 @@ type StoredCookie: send {
     creation_seq: u64,
 }
 
+type DomainBucket: send {
+    domain: String,
+    cookies: List[StoredCookie],
+}
+
 /// Pure, deterministic RFC 6265 cookie jar matching by domain, path, transport
 /// security, and explicit UTC Unix timestamp.
 pub opaque type CookieJar: send {
-    entries: List[StoredCookie],
-    by_domain: Map[String, List[u64]],
-    domain_keys: List[String],
-    by_seq: Map[u64, u64],
+    buckets: List[DomainBucket],
+    domain_index: Map[String, u64],
+    count: u64,
+    secure_count: u64,
     next_seq: u64,
 }
 
-fn map_std_error(take e: std.http_cookie.Error) -> Error noalloc {
-    match e {
-        Invalid(i) => Invalid(i),
-        TooMany => TooMany,
-    }
+/// Borrowed match set referencing entries in a `CookieJar` without cloning
+/// cookie names or values. Valid while the jar is not modified.
+pub opaque type JarMatches {
+    slots: List[u64],
 }
 
-/// RFC 6265bis §5.2 CTL exclusion: %x00-08 / %x0A-1F / %x7F (HTAB 0x09 allowed).
-fn is_invalid_ctl(b: u8) -> bool noalloc {
-    b <= 8 || (b >= 10 && b <= 31) || b == 127
-}
+const CLS_TOKEN: u8 = 1
 
-fn check_no_ctl(data: Bytes) -> Result[(), Error] noalloc {
-    for i in 0u64 .. list.len(data) {
-        if is_invalid_ctl(data[i]) {
-            return Error(InvalidControl(i))
+const CLS_OCTET: u8 = 2
+
+const CLS_CTL: u8 = 4
+
+const CLS_DATE_DELIM: u8 = 8
+
+const CLS_PATH: u8 = 16
+
+const CLS_DOM_ALNUM: u8 = 32
+
+const CLS_DIGIT: u8 = 64
+
+const MIN_COOKIE_EXPIRY_UNIX_SECS: i64 = -11644473600
+
+const CHAR_CLASS: Inline[u8, 256] = build_char_class()
+
+fn build_char_class() -> Inline[u8, 256] noalloc {
+    let mut tbl: Inline[u8, 256] = [0; 256]
+    for i in 0u64 .. 256 {
+        let b: u8 = int.truncate(i)
+        let mut v: u8 = 0
+        if std.http1.token(b) {
+            v = v | CLS_TOKEN
         }
-    }
-    Ok(())
-}
-
-/// Parses a `Cookie` request header field into spans referencing `data`,
-/// replacing `out`. Empty semicolon segments are ignored. Values retain any
-/// surrounding quotes. Rejects control characters and invalid tokens/octets.
-pub fn parse_cookie(mut out: List[Pair], data: Bytes, max_pairs: u64) -> Result[(), Error] {
-    match std.http_cookie.parse_cookie(mut out, data, max_pairs) {
-        Ok(()) => Ok(()),
-        Error(e) => {
-            if let Error(control) = check_no_ctl(data) {
-                return Error(control)
-            }
-            Error(map_std_error(take e))
-        },
-    }
-}
-
-fn starts_with_ascii_ci(data: Bytes, prefix: Bytes) -> bool noalloc {
-    let plen = list.len(prefix)
-    if list.len(data) < plen {
-        return false
-    }
-    for i in 0u64 .. plen {
-        if int.to_ascii_lower(data[i]) != int.to_ascii_lower(prefix[i]) {
-            return false
+        if b >= 33 && b <= 126 && b != b'"' && b != b',' && b != b';' && b != b'\\' {
+            v = v | CLS_OCTET
         }
+        if b <= 8 || (b >= 10 && b <= 31) || b == 127 {
+            v = v | CLS_CTL
+        }
+        if b == 9
+            || (b >= 32 && b <= 47)
+            || (b >= 59 && b <= 64)
+            || (b >= 91 && b <= 96)
+            || (b >= 123 && b <= 126) {
+            v = v | CLS_DATE_DELIM
+        }
+        if b >= 32 && b <= 126 && b != b';' {
+            v = v | CLS_PATH
+        }
+        if (b >= b'0' && b <= b'9') || (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') {
+            v = v | CLS_DOM_ALNUM
+        }
+        if b >= b'0' && b <= b'9' {
+            v = v | CLS_DIGIT
+        }
+        tbl[i] = v
     }
-    true
+    tbl
 }
 
 fn mk_span(start: u64, end: u64) -> Span noalloc {
@@ -127,35 +193,168 @@ fn span_len(s: Span) -> u64 noalloc {
     s.end - s.start
 }
 
-const COOKIE_OCTET_LO: u64 = 0xf7ffeffa00000000
-
-const COOKIE_OCTET_HI: u64 = 0x7fffffffefffffff
-
-fn cookie_octet(b: u8) -> bool noalloc {
-    if b < 64 {
-        ((COOKIE_OCTET_LO >> int.widen(b)) & 1) != 0
-    } else if b < 128 {
-        ((COOKIE_OCTET_HI >> int.widen(b - 64)) & 1) != 0
-    } else {
-        false
+fn skip_ows(data: Bytes, start: u64, end: u64) -> u64 noalloc {
+    let mut at = start
+    while at < end && (data[at] == b' ' || data[at] == 9) {
+        at += 1
     }
+    at
 }
 
-fn valid_name(data: Bytes, s: Span) -> bool noalloc {
-    if s.end <= s.start {
-        return false
+fn trim_ows_end(data: Bytes, start: u64, end_in: u64) -> u64 noalloc {
+    let mut end = end_in
+    while end > start && (data[end - 1] == b' ' || data[end - 1] == 9) {
+        end -= 1
     }
-    for i in s.start .. s.end {
-        if !std.http1.token(data[i]) {
-            return false
+    end
+}
+
+fn trim_wsp(data: Bytes, start: u64, end: u64) -> Span noalloc {
+    let lo = skip_ows(data, start, end)
+    let hi = trim_ows_end(data, lo, end)
+    mk_span(lo, hi)
+}
+
+/// Scans forward from `start` up to `end` while every byte is a valid RFC 6265
+/// `cookie-octet`, using 32-byte and 16-byte SIMD chunks when available.
+fn scan_cookie_octets(data: Bytes, start: u64, end: u64) -> u64 noalloc {
+    let mut p = start
+    if int.wrapping_sub(end, p) >= 32 {
+        let off33: Simd[u8, 32] = simd.splat(33u8)
+        let lim93: Simd[u8, 32] = simd.splat(93u8)
+        let q_quote: Simd[u8, 32] = simd.splat(b'"')
+        let q_comma: Simd[u8, 32] = simd.splat(b',')
+        let q_semi: Simd[u8, 32] = simd.splat(b';')
+        let q_bslash: Simd[u8, 32] = simd.splat(b'\\')
+        while int.wrapping_sub(end, p) >= 32 {
+            let v: Simd[u8, 32] = list.lanes(data, p)
+            let bad = simd.lt(lim93, simd.wrapping_sub(v, off33))
+                | simd.eq(v, q_quote)
+                | simd.eq(v, q_comma)
+                | simd.eq(v, q_semi)
+                | simd.eq(v, q_bslash)
+            let mask = simd.bitmask(bad)
+            if mask != 0 {
+                return int.wrapping_add(p, int.widen(int.trailing_zeros(mask)))
+            }
+            p = int.wrapping_add(p, 32)
         }
     }
-    true
+    if int.wrapping_sub(end, p) >= 16 {
+        let off33: Simd[u8, 16] = simd.splat(33u8)
+        let lim93: Simd[u8, 16] = simd.splat(93u8)
+        let q_quote: Simd[u8, 16] = simd.splat(b'"')
+        let q_comma: Simd[u8, 16] = simd.splat(b',')
+        let q_semi: Simd[u8, 16] = simd.splat(b';')
+        let q_bslash: Simd[u8, 16] = simd.splat(b'\\')
+        let v: Simd[u8, 16] = list.lanes(data, p)
+        let bad = simd.lt(lim93, simd.wrapping_sub(v, off33))
+            | simd.eq(v, q_quote)
+            | simd.eq(v, q_comma)
+            | simd.eq(v, q_semi)
+            | simd.eq(v, q_bslash)
+        let mask = simd.bitmask(bad)
+        if mask != 0 {
+            return int.wrapping_add(p, int.widen(int.trailing_zeros(mask)))
+        }
+        p = int.wrapping_add(p, 16)
+    }
+    while p < end && (CHAR_CLASS[data[p]] & CLS_OCTET) != 0 {
+        p += 1
+    }
+    p
 }
 
-fn valid_value(data: Bytes, s: Span) -> bool noalloc {
-    let mut start = s.start
-    let mut end = s.end
+/// Slow exact CTL scan from `from..n` when the fast printable-ASCII SIMD scan
+/// encountered a byte outside 0x20..=0x7E (HTAB 0x09, non-ASCII >= 0x80, or a CTL).
+fn check_no_ctl_slow(data: Bytes, from: u64) -> Result[bool, Error] noalloc {
+    let n = list.len(data)
+    let mut p = from
+    while p < n {
+        if (CHAR_CLASS[data[p]] & CLS_CTL) != 0 {
+            return Error(InvalidControl(p))
+        }
+        p += 1
+    }
+    Ok(false)
+}
+
+/// RFC 6265bis §5.2 CTL exclusion: %x00-08 / %x0A-1F / %x7F (HTAB 0x09 allowed).
+/// Returns `Ok(true)` when every byte in `from..n` is printable ASCII (0x20..=0x7E),
+/// `Ok(false)` when no CTLs are present and at least one byte is HTAB or >= 0x80.
+fn check_no_ctl_and_ascii_from(data: Bytes, from: u64) -> Result[bool, Error] noalloc {
+    let n = list.len(data)
+    let rem = int.wrapping_sub(n, from)
+    if rem >= 32 {
+        let off32: Simd[u8, 32] = simd.splat(32u8)
+        let lim94: Simd[u8, 32] = simd.splat(94u8)
+        let mut p = from
+        while int.wrapping_add(p, 32) < n {
+            let v: Simd[u8, 32] = list.lanes(data, p)
+            if simd.any(simd.lt(lim94, simd.wrapping_sub(v, off32))) {
+                return check_no_ctl_slow(data, p)
+            }
+            p = int.wrapping_add(p, 32)
+        }
+        let tail_start = int.wrapping_sub(n, 32)
+        let v: Simd[u8, 32] = list.lanes(data, tail_start)
+        if simd.any(simd.lt(lim94, simd.wrapping_sub(v, off32))) {
+            return check_no_ctl_slow(data, tail_start)
+        }
+        return Ok(true)
+    }
+    if rem >= 16 {
+        let off32: Simd[u8, 16] = simd.splat(32u8)
+        let lim94: Simd[u8, 16] = simd.splat(94u8)
+        let v0: Simd[u8, 16] = list.lanes(data, from)
+        if simd.any(simd.lt(lim94, simd.wrapping_sub(v0, off32))) {
+            return check_no_ctl_slow(data, from)
+        }
+        let tail_start = int.wrapping_sub(n, 16)
+        let v1: Simd[u8, 16] = list.lanes(data, tail_start)
+        if simd.any(simd.lt(lim94, simd.wrapping_sub(v1, off32))) {
+            return check_no_ctl_slow(data, tail_start)
+        }
+        return Ok(true)
+    }
+    let mut p = from
+    let mut all_printable = true
+    while p < n {
+        let b = data[p]
+        if int.wrapping_sub(b, 32) > 94 {
+            if (CHAR_CLASS[b] & CLS_CTL) != 0 {
+                return Error(InvalidControl(p))
+            }
+            all_printable = false
+        }
+        p += 1
+    }
+    Ok(all_printable)
+}
+
+fn check_no_ctl_from(data: Bytes, from: u64) -> Result[(), Error] noalloc {
+    let _ = check_no_ctl_and_ascii_from(data, from)?
+    Ok(())
+}
+
+fn check_no_ctl(data: Bytes) -> Result[(), Error] noalloc {
+    check_no_ctl_from(data, 0)
+}
+
+fn valid_name_slice(data: Bytes, start: u64, end: u64) -> bool noalloc {
+    if end <= start {
+        return false
+    }
+    let mut bad: u8 = 0
+    for i in start .. end {
+        bad = bad | ((CHAR_CLASS[data[i]] & CLS_TOKEN) ^ CLS_TOKEN)
+    }
+    bad == 0
+}
+
+fn valid_value_slice(data: Bytes, start_in: u64, end_in: u64) -> bool noalloc {
+    let mut start = start_in
+    let mut end = end_in
     if end - start >= 2 && data[start] == b'"' {
         if data[end - 1] != b'"' {
             return false
@@ -163,79 +362,213 @@ fn valid_value(data: Bytes, s: Span) -> bool noalloc {
         start += 1
         end -= 1
     }
-    for i in start .. end {
-        if !cookie_octet(data[i]) {
-            return false
-        }
-    }
-    true
+    scan_cookie_octets(data, start, end) == end
 }
 
-fn trim_wsp(data: Bytes, start: u64, end: u64) -> Span noalloc {
-    let mut lo = start
-    let mut hi = end
-    while lo < hi && (data[lo] == b' ' || data[lo] == 9) {
-        lo += 1
-    }
-    while hi > lo && (data[hi - 1] == b' ' || data[hi - 1] == 9) {
-        hi -= 1
-    }
-    mk_span(lo, hi)
-}
-
-fn pair_at(
-    data: Bytes,
-    piece: Span,
-    trim_name: bool,
-    validate_wire: bool,
-) -> Result[Pair, Error] noalloc {
-    let Some(eq) = list.find_byte(data, piece.start, piece.end, b'=') else {
-        return Error(Invalid(piece.start))
-    }
-    let name = if trim_name {
-        trim_wsp(data, piece.start, eq)
-    } else {
-        mk_span(piece.start, eq)
-    }
-    let value = trim_wsp(data, eq + 1, piece.end)
-    if span_len(name) == 0 {
-        return Error(Invalid(name.start))
-    }
-    if validate_wire {
-        if !valid_name(data, name) {
-            return Error(Invalid(name.start))
-        }
-        if !valid_value(data, value) {
-            return Error(Invalid(value.start))
-        }
-    }
-    Ok(std.http_cookie.Pair(name: name, value: value))
-}
-
-fn next_piece(data: Bytes, at: u64) -> (Span, u64) noalloc {
-    let n = list.len(data)
-    let end = match list.find_byte(data, at, n, b';') {
-        Some(i) => i,
-        None => n,
-    }
-    let next = if end == n {
-        end
-    } else {
-        end + 1
-    }
-    (trim_wsp(data, at, end), next)
-}
-
-fn eq_ascii_span(data: Bytes, s: Span, text: Bytes) -> bool noalloc {
-    if span_len(s) != list.len(text) {
+fn valid_path_slice(data: Bytes, start: u64, end: u64) -> bool noalloc {
+    if end <= start || data[start] != b'/' {
         return false
     }
-    for i in 0 .. span_len(s) {
-        if int.to_ascii_lower(data[s.start + i]) != text[i] {
-            return false
+    let mut bad: u8 = 0
+    for i in start + 1 .. end {
+        bad = bad | ((CHAR_CLASS[data[i]] & CLS_PATH) ^ CLS_PATH)
+    }
+    bad == 0
+}
+
+fn valid_domain_slice(data: Bytes, start: u64, end: u64) -> bool noalloc {
+    let w = end - start
+    if w == 0 || w > 253 {
+        return false
+    }
+    let mut label_len: u64 = 0
+    let mut ends_in_hyphen = false
+    let mut numeric = true
+    for i in start .. end {
+        let b = data[i]
+        if b == b'.' {
+            if label_len == 0 || ends_in_hyphen {
+                return false
+            }
+            label_len = 0
+            numeric = true
+            ends_in_hyphen = false
+        } else {
+            let cls = CHAR_CLASS[b]
+            if label_len == 63 || ((cls & CLS_DOM_ALNUM) == 0 && !(b == b'-' && label_len != 0)) {
+                return false
+            }
+            if (cls & CLS_DIGIT) == 0 {
+                numeric = false
+            }
+            label_len += 1
+            ends_in_hyphen = b == b'-'
         }
     }
-    true
+    label_len != 0 && !ends_in_hyphen && !numeric
+}
+
+fn parse_one_cookie_pair(data: Bytes, start: u64, n: u64) -> Result[(Pair, u64), Error] noalloc {
+    let mut p = start
+    while p < n && (CHAR_CLASS[data[p]] & CLS_TOKEN) != 0 {
+        p += 1
+    }
+    if p == start || p >= n || data[p] != b'=' {
+        check_no_ctl(data)?
+        return Error(Invalid(start))
+    }
+    let name = mk_span(start, p)
+    let after_eq = p + 1
+    let val_start = skip_ows(data, after_eq, n)
+    if val_start >= n || data[val_start] == b';' {
+        let next = if val_start < n {
+            val_start + 1
+        } else {
+            n
+        }
+        return Ok((std.http_cookie.Pair(name: name, value: mk_span(after_eq, after_eq)), next))
+    }
+    if data[val_start] == b'"' {
+        let close = scan_cookie_octets(data, val_start + 1, n)
+        if close >= n || data[close] != b'"' {
+            check_no_ctl(data)?
+            return Error(Invalid(val_start))
+        }
+        let val_end = close + 1
+        let after = skip_ows(data, val_end, n)
+        if after < n && data[after] != b';' {
+            check_no_ctl(data)?
+            return Error(Invalid(val_start))
+        }
+        let next = if after < n {
+            after + 1
+        } else {
+            n
+        }
+        return Ok((std.http_cookie.Pair(name: name, value: mk_span(val_start, val_end)), next))
+    }
+    let val_end = scan_cookie_octets(data, val_start, n)
+    let after = skip_ows(data, val_end, n)
+    if after < n && data[after] != b';' {
+        check_no_ctl(data)?
+        return Error(Invalid(val_start))
+    }
+    let next = if after < n {
+        after + 1
+    } else {
+        n
+    }
+    Ok((std.http_cookie.Pair(name: name, value: mk_span(val_start, val_end)), next))
+}
+
+fn skip_empty_cookie_segments(data: Bytes, start: u64, n: u64) -> u64 noalloc {
+    let mut at = start
+    while at < n {
+        let b = data[at]
+        if b == b' ' || b == 9 || b == b';' {
+            at += 1
+        } else {
+            return at
+        }
+    }
+    n
+}
+
+fn parse_cookie_multi(
+    mut out: List[Pair],
+    data: Bytes,
+    max_pairs: u64,
+    first: Pair,
+    start: u64,
+    n: u64,
+) -> Result[(), Error] {
+    let mut buf: Inline[Pair, 32] = [first; 32]
+    let mut count = 1u64
+    let mut at = start
+    while at < n {
+        let (pair, next) = parse_one_cookie_pair(data, at, n)?
+        if count == max_pairs {
+            check_no_ctl(data)?
+            return Error(TooMany)
+        }
+        if count == 32 {
+            let mut overflow: List[Pair] = list.with_capacity(64)
+            list.append(mut overflow, inline.as_list(buf))
+            list.push(mut overflow, pair)
+            count = 33
+            at = skip_empty_cookie_segments(data, next, n)
+            while at < n {
+                let (p2, n2) = parse_one_cookie_pair(data, at, n)?
+                if count == max_pairs {
+                    check_no_ctl(data)?
+                    return Error(TooMany)
+                }
+                list.push(mut overflow, p2)
+                count += 1
+                at = skip_empty_cookie_segments(data, n2, n)
+            }
+            list.clear(mut out)
+            list.append(mut out, overflow)
+            return Ok(())
+        }
+        buf[count] = pair
+        count += 1
+        at = skip_empty_cookie_segments(data, next, n)
+    }
+    if count > list.capacity(out) {
+        list.reserve(mut out, count - list.len(out))
+    }
+    list.clear(mut out)
+    list.append(mut out, list.slice(inline.as_list(buf), 0, count))
+    Ok(())
+}
+
+/// Parses a `Cookie` request header field into spans referencing `data`,
+/// replacing `out`. Empty semicolon segments are ignored. Values retain any
+/// surrounding quotes. Rejects control characters and invalid tokens/octets.
+pub fn parse_cookie(mut out: List[Pair], data: Bytes, max_pairs: u64) -> Result[(), Error] {
+    let n = list.len(data)
+    let first_start = skip_empty_cookie_segments(data, 0, n)
+    if first_start >= n {
+        list.clear(mut out)
+        return Ok(())
+    }
+    let (first, next) = parse_one_cookie_pair(data, first_start, n)?
+    if max_pairs == 0 {
+        check_no_ctl(data)?
+        return Error(TooMany)
+    }
+    let second_start = skip_empty_cookie_segments(data, next, n)
+    if second_start >= n {
+        list.clear(mut out)
+        list.push(mut out, first)
+        return Ok(())
+    }
+    parse_cookie_multi(mut out, data, max_pairs, first, second_start, n)
+}
+
+fn is_host_prefix(name: Bytes) -> bool noalloc {
+    list.len(name) >= 7
+        && name[0] == b'_'
+        && name[1] == b'_'
+        && (name[2] | 32) == b'h'
+        && (name[3] | 32) == b'o'
+        && (name[4] | 32) == b's'
+        && (name[5] | 32) == b't'
+        && name[6] == b'-'
+}
+
+fn is_secure_prefix(name: Bytes) -> bool noalloc {
+    list.len(name) >= 9
+        && name[0] == b'_'
+        && name[1] == b'_'
+        && (name[2] | 32) == b's'
+        && (name[3] | 32) == b'e'
+        && (name[4] | 32) == b'c'
+        && (name[5] | 32) == b'u'
+        && (name[6] | 32) == b'r'
+        && (name[7] | 32) == b'e'
+        && name[8] == b'-'
 }
 
 fn parse_max_age_saturating(data: Bytes, s: Span) -> Option[i64] noalloc {
@@ -247,75 +580,65 @@ fn parse_max_age_saturating(data: Bytes, s: Span) -> Option[i64] noalloc {
     if at >= s.end {
         return None
     }
-    for i in at .. s.end {
-        if !int.is_ascii_digit(data[i]) {
-            return None
-        }
-    }
     let limit: u64 = if negative {
         9223372036854775808
     } else {
         9223372036854775807
     }
-    match int.parse_decimal_span(data, at, s.end, limit) {
-        Ok(value) => {
-            if value == 9223372036854775808 {
-                Some(-9223372036854775808)
-            } else {
-                let signed: i64 = int.narrow(value)
-                Some(
-                    if negative {
-                        -signed
-                    } else {
-                        signed
-                    },
-                )
-            }
-        },
-        Error(_) => {
-            if negative {
-                Some(-9223372036854775808)
-            } else {
-                Some(9223372036854775807)
-            }
-        },
-    }
-}
-
-fn valid_path(data: Bytes, s: Span) -> bool noalloc {
-    if span_len(s) == 0 || data[s.start] != b'/' {
-        return false
-    }
-    for i in s.start .. s.end {
+    let mut acc: u64 = 0
+    let mut overflow = false
+    for i in at .. s.end {
         let b = data[i]
-        if b < 32 || b > 126 || b == b';' {
-            return false
+        if b < b'0' || b > b'9' {
+            return None
+        }
+        if !overflow {
+            let d: u64 = int.widen(b - b'0')
+            if acc > (limit - d) / 10 {
+                overflow = true
+            } else {
+                acc = acc * 10 + d
+            }
         }
     }
-    true
-}
-
-fn date_delimiter(b: u8) -> bool noalloc {
-    b == 9
-        || (b >= 32 && b <= 47)
-        || (b >= 59 && b <= 64)
-        || (b >= 91 && b <= 96)
-        || (b >= 123 && b <= 126)
+    if overflow || (negative && acc == 9223372036854775808) {
+        Some(
+            if negative {
+                -9223372036854775808
+            } else {
+                9223372036854775807
+            },
+        )
+    } else {
+        let signed: i64 = int.narrow(acc)
+        Some(
+            if negative {
+                -signed
+            } else {
+                signed
+            },
+        )
+    }
 }
 
 fn date_number(data: Bytes, token: Span, min: u64, max: u64) -> Option[u16] noalloc {
     let mut end = token.start
-    while end < token.end && int.is_ascii_digit(data[end]) {
+    let mut val: u16 = 0
+    while end < token.end {
+        let b = data[end]
+        if b < b'0' || b > b'9' {
+            break
+        }
+        if end - token.start < 4 {
+            val = val * 10 + int.widen(b - b'0')
+        }
         end += 1
     }
     let digits = end - token.start
     if digits < min || digits > max {
         return None
     }
-    match int.parse_decimal_span(data, token.start, end, 9999) {
-        Ok(n) => Some(int.narrow(n)),
-        Error(_) => None,
-    }
+    Some(val)
 }
 
 fn date_clock(data: Bytes, token: Span) -> Option[(u8, u8, u8)] noalloc {
@@ -342,13 +665,10 @@ fn date_clock(data: Bytes, token: Span) -> Option[(u8, u8, u8)] noalloc {
     Some((int.narrow(hour), int.narrow(minute), int.narrow(second)))
 }
 
-fn date_month(data: Bytes, token: Span) -> Option[u8] noalloc {
-    if span_len(token) < 3 {
-        return None
-    }
-    let b0 = int.to_ascii_lower(data[token.start])
-    let b1 = int.to_ascii_lower(data[token.start + 1])
-    let b2 = int.to_ascii_lower(data[token.start + 2])
+fn parse_month_3(b0_raw: u8, b1_raw: u8, b2_raw: u8) -> Option[u8] noalloc {
+    let b0 = b0_raw | 32
+    let b1 = b1_raw | 32
+    let b2 = b2_raw | 32
     match b0 {
         b'j' => if b1 == b'a' && b2 == b'n' {
             Some(1)
@@ -402,20 +722,105 @@ fn date_month(data: Bytes, token: Span) -> Option[u8] noalloc {
     }
 }
 
+fn is_imf_weekday_3(b0: u8, b1: u8, b2: u8) -> bool noalloc {
+    match b0 {
+        b'M' => b1 == b'o' && b2 == b'n',
+        b'T' => (b1 == b'u' && b2 == b'e') || (b1 == b'h' && b2 == b'u'),
+        b'W' => b1 == b'e' && b2 == b'd',
+        b'F' => b1 == b'r' && b2 == b'i',
+        b'S' => (b1 == b'a' && b2 == b't') || (b1 == b'u' && b2 == b'n'),
+        _ => false,
+    }
+}
+
+fn parse_two_digits(data: Bytes, at: u64) -> Option[u8] noalloc {
+    let d0 = int.wrapping_sub(data[at], b'0')
+    let d1 = int.wrapping_sub(data[at + 1], b'0')
+    if d0 > 9 || d1 > 9 {
+        return None
+    }
+    Some(d0 * 10 + d1)
+}
+
+fn make_cookie_timestamp(
+    full_year: u16,
+    mon: u8,
+    day: u8,
+    h: u8,
+    m: u8,
+    s: u8,
+) -> Option[std.time.Timestamp] noalloc {
+    if full_year < 1601 {
+        return None
+    }
+    let Some(date) = std.time.date(full_year, mon, day) else {
+        return None
+    }
+    let Some(civil) = std.time.at(date, h, m, s, 0) else {
+        return None
+    }
+    std.time.timestamp(civil, 0)
+}
+
+// Fast path for canonical 29-byte IMF-fixdate ("Wed, 07 Jun 2035 12:34:56 GMT"),
+// mathematically equivalent to RFC 6265 §5.1.1 tokenization when all delimiters
+// and token shapes match.
+fn cookie_date_imf(data: Bytes, s: u64) -> Option[Option[std.time.Timestamp]] noalloc {
+    if data[s + 3] != b','
+        || data[s + 4] != b' '
+        || data[s + 7] != b' '
+        || data[s + 11] != b' '
+        || data[s + 16] != b' '
+        || data[s + 19] != b':'
+        || data[s + 22] != b':'
+        || data[s + 25] != b' '
+        || !is_imf_weekday_3(data[s], data[s + 1], data[s + 2]) {
+        return None
+    }
+    let Some(day) = parse_two_digits(data, s + 5) else {
+        return None
+    }
+    let Some(mon) = parse_month_3(data[s + 8], data[s + 9], data[s + 10]) else {
+        return None
+    }
+    let Some(y_hi) = parse_two_digits(data, s + 12) else {
+        return None
+    }
+    let Some(y_lo) = parse_two_digits(data, s + 14) else {
+        return None
+    }
+    let Some(h) = parse_two_digits(data, s + 17) else {
+        return None
+    }
+    let Some(m) = parse_two_digits(data, s + 20) else {
+        return None
+    }
+    let Some(sec) = parse_two_digits(data, s + 23) else {
+        return None
+    }
+    let full_year: u16 = int.widen(y_hi) * 100 + int.widen(y_lo)
+    Some(make_cookie_timestamp(full_year, mon, day, h, m, sec))
+}
+
 // RFC 6265 §5.1.1 recognizes the first token of each kind in any order.
 fn cookie_date(data: Bytes, field: Span) -> Option[std.time.Timestamp] noalloc {
+    if span_len(field) == 29 {
+        if let Some(fast) = cookie_date_imf(data, field.start) {
+            return fast
+        }
+    }
     let mut clock: Option[(u8, u8, u8)] = None
     let mut day: Option[u16] = None
     let mut month: Option[u8] = None
     let mut year: Option[u16] = None
     let mut at = field.start
     while at < field.end {
-        if date_delimiter(data[at]) {
+        if (CHAR_CLASS[data[at]] & CLS_DATE_DELIM) != 0 {
             at += 1
             continue
         }
         let start = at
-        while at < field.end && !date_delimiter(data[at]) {
+        while at < field.end && (CHAR_CLASS[data[at]] & CLS_DATE_DELIM) == 0 {
             at += 1
         }
         let token = mk_span(start, at)
@@ -431,8 +836,8 @@ fn cookie_date(data: Bytes, field: Span) -> Option[std.time.Timestamp] noalloc {
                 continue
             }
         }
-        if month == None {
-            if let Some(m) = date_month(data, token) {
+        if month == None && span_len(token) >= 3 {
+            if let Some(m) = parse_month_3(data[start], data[start + 1], data[start + 2]) {
                 month = Some(m)
                 continue
             }
@@ -460,26 +865,457 @@ fn cookie_date(data: Bytes, field: Span) -> Option[std.time.Timestamp] noalloc {
     } else {
         y
     }
-    if full_year < 1601 {
-        return None
-    }
-    let Some(date) = std.time.date(full_year, mon, int.narrow(d)) else {
-        return None
-    }
-    let Some(civil) = std.time.at(date, h, m, s, 0) else {
-        return None
-    }
-    std.time.timestamp(civil, 0)
+    make_cookie_timestamp(full_year, mon, int.narrow(d), h, m, s)
 }
 
-fn parse_set_cookie_mode(data: Bytes, relaxed_pair: bool) -> Result[SetCookie, Error] noalloc {
-    check_no_ctl(data)?
+fn trim_attr_val(data: Bytes, vlo_in: u64, semi: u64, all_printable: bool) -> (u64, u64) noalloc {
+    let mut vlo = vlo_in
+    if vlo < semi && (data[vlo] == b' ' || (!all_printable && data[vlo] == 9)) {
+        vlo = skip_ows(data, vlo, semi)
+    }
+    let vhi = if semi > vlo && (data[semi - 1] == b' ' || (!all_printable && data[semi - 1] == 9)) {
+        trim_ows_end(data, vlo, semi)
+    } else {
+        semi
+    }
+    (vlo, vhi)
+}
+
+fn parse_set_cookie_attr_slow(
+    data: Bytes,
+    an_start: u64,
+    semi: u64,
+    all_printable: bool,
+    mut result: SetCookie,
+) noalloc {
+    let (an_end, aval_start, aval_end) = match list.find_byte(data, an_start, semi, b'=') {
+        Some(eq) => {
+            let aend = if eq > an_start
+                && (data[eq - 1] == b' ' || (!all_printable && data[eq - 1] == 9)) {
+                trim_ows_end(data, an_start, eq)
+            } else {
+                eq
+            }
+            let (vlo, vhi) = trim_attr_val(data, eq + 1, semi, all_printable)
+            (aend, vlo, vhi)
+        },
+        None => {
+            let aend = if semi > an_start
+                && (data[semi - 1] == b' ' || (!all_printable && data[semi - 1] == 9)) {
+                trim_ows_end(data, an_start, semi)
+            } else {
+                semi
+            }
+            (aend, aend, aend)
+        },
+    }
+    let alen = an_end - an_start
+    match alen {
+        4 => if (data[an_start] | 32) == b'p'
+            && (data[an_start + 1] | 32) == b'a'
+            && (data[an_start + 2] | 32) == b't'
+            && (data[an_start + 3] | 32) == b'h' {
+            let ok_path = if all_printable {
+                aval_end > aval_start && data[aval_start] == b'/'
+            } else {
+                valid_path_slice(data, aval_start, aval_end)
+            }
+            result.path = if ok_path {
+                Some(mk_span(aval_start, aval_end))
+            } else {
+                None
+            }
+        },
+        6 => {
+            let c0 = data[an_start] | 32
+            if c0 == b'd' {
+                if (data[an_start + 1] | 32) == b'o'
+                    && (data[an_start + 2] | 32) == b'm'
+                    && (data[an_start + 3] | 32) == b'a'
+                    && (data[an_start + 4] | 32) == b'i'
+                    && (data[an_start + 5] | 32) == b'n' {
+                    if aval_end > aval_start {
+                        let start = if data[aval_start] == b'.' {
+                            aval_start + 1
+                        } else {
+                            aval_start
+                        }
+                        if start < aval_end {
+                            result.domain = Some(mk_span(start, aval_end))
+                        }
+                    }
+                }
+            } else if c0 == b's'
+                && (data[an_start + 1] | 32) == b'e'
+                && (data[an_start + 2] | 32) == b'c'
+                && (data[an_start + 3] | 32) == b'u'
+                && (data[an_start + 4] | 32) == b'r'
+                && (data[an_start + 5] | 32) == b'e' {
+                result.secure = true
+            }
+        },
+        7 => {
+            let c0 = data[an_start] | 32
+            if c0 == b'e' {
+                if (data[an_start + 1] | 32) == b'x'
+                    && (data[an_start + 2] | 32) == b'p'
+                    && (data[an_start + 3] | 32) == b'i'
+                    && (data[an_start + 4] | 32) == b'r'
+                    && (data[an_start + 5] | 32) == b'e'
+                    && (data[an_start + 6] | 32) == b's' {
+                    if let Some(stamp) = cookie_date(data, mk_span(aval_start, aval_end)) {
+                        result.expires = Some(stamp)
+                    }
+                }
+            } else if c0 == b'm'
+                && (data[an_start + 1] | 32) == b'a'
+                && (data[an_start + 2] | 32) == b'x'
+                && data[an_start + 3] == b'-'
+                && (data[an_start + 4] | 32) == b'a'
+                && (data[an_start + 5] | 32) == b'g'
+                && (data[an_start + 6] | 32) == b'e' {
+                if let Some(
+                    seconds,
+                ) = parse_max_age_saturating(data, mk_span(aval_start, aval_end)) {
+                    result.max_age = Some(seconds)
+                }
+            }
+        },
+        8 => {
+            let c0 = data[an_start] | 32
+            if c0 == b'h' {
+                if (data[an_start + 1] | 32) == b't'
+                    && (data[an_start + 2] | 32) == b't'
+                    && (data[an_start + 3] | 32) == b'p'
+                    && (data[an_start + 4] | 32) == b'o'
+                    && (data[an_start + 5] | 32) == b'n'
+                    && (data[an_start + 6] | 32) == b'l'
+                    && (data[an_start + 7] | 32) == b'y' {
+                    result.http_only = true
+                }
+            } else if c0 == b's'
+                && (data[an_start + 1] | 32) == b'a'
+                && (data[an_start + 2] | 32) == b'm'
+                && (data[an_start + 3] | 32) == b'e'
+                && (data[an_start + 4] | 32) == b's'
+                && (data[an_start + 5] | 32) == b'i'
+                && (data[an_start + 6] | 32) == b't'
+                && (data[an_start + 7] | 32) == b'e' {
+                match aval_end - aval_start {
+                    3 => if (data[aval_start] | 32) == b'l'
+                        && (data[aval_start + 1] | 32) == b'a'
+                        && (data[aval_start + 2] | 32) == b'x' {
+                        result.same_site = Some(Lax)
+                    },
+                    4 => if (data[aval_start] | 32) == b'n'
+                        && (data[aval_start + 1] | 32) == b'o'
+                        && (data[aval_start + 2] | 32) == b'n'
+                        && (data[aval_start + 3] | 32) == b'e' {
+                        result.same_site = Some(SameSiteNone)
+                    },
+                    6 => if (data[aval_start] | 32) == b's'
+                        && (data[aval_start + 1] | 32) == b't'
+                        && (data[aval_start + 2] | 32) == b'r'
+                        && (data[aval_start + 3] | 32) == b'i'
+                        && (data[aval_start + 4] | 32) == b'c'
+                        && (data[aval_start + 5] | 32) == b't' {
+                        result.same_site = Some(Strict)
+                    },
+                    _ => {},
+                }
+            }
+        },
+        11 => if (data[an_start] | 32) == b'p'
+            && (data[an_start + 1] | 32) == b'a'
+            && (data[an_start + 2] | 32) == b'r'
+            && (data[an_start + 3] | 32) == b't'
+            && (data[an_start + 4] | 32) == b'i'
+            && (data[an_start + 5] | 32) == b't'
+            && (data[an_start + 6] | 32) == b'i'
+            && (data[an_start + 7] | 32) == b'o'
+            && (data[an_start + 8] | 32) == b'n'
+            && (data[an_start + 9] | 32) == b'e'
+            && (data[an_start + 10] | 32) == b'd' {
+            result.partitioned = true
+        },
+        _ => {},
+    }
+}
+
+fn parse_set_cookie_attrs(
+    data: Bytes,
+    start_at: u64,
+    n: u64,
+    base: SetCookie,
+    all_printable: bool,
+) -> SetCookie noalloc {
+    let mut at = start_at
+    let mut result = base
+    while at < n {
+        let semi = match list.find_byte(data, at, n, b';') {
+            Some(pos) => pos,
+            None => n,
+        }
+        let mut an_start = at
+        if an_start < semi {
+            let b0 = data[an_start]
+            if b0 == b' ' {
+                an_start += 1
+                if an_start < semi
+                    && (data[an_start] == b' ' || (!all_printable && data[an_start] == 9)) {
+                    an_start = skip_ows(data, an_start, semi)
+                }
+            } else if !all_printable && b0 == 9 {
+                an_start = skip_ows(data, an_start, semi)
+            }
+        }
+        let next = if semi < n {
+            semi + 1
+        } else {
+            n
+        }
+        let seg_len = semi - an_start
+        if seg_len >= 4 {
+            let c0 = data[an_start] | 32
+            if c0 == b'p' {
+                if seg_len > 4
+                    && data[an_start + 4] == b'='
+                    && (data[an_start + 1] | 32) == b'a'
+                    && (data[an_start + 2] | 32) == b't'
+                    && (data[an_start + 3] | 32) == b'h' {
+                    let (vlo, vhi) = trim_attr_val(data, an_start + 5, semi, all_printable)
+                    let ok_path = if all_printable {
+                        vhi > vlo && data[vlo] == b'/'
+                    } else {
+                        valid_path_slice(data, vlo, vhi)
+                    }
+                    result.path = if ok_path {
+                        Some(mk_span(vlo, vhi))
+                    } else {
+                        None
+                    }
+                    at = next
+                    continue
+                } else if seg_len == 11
+                    && (data[an_start + 1] | 32) == b'a'
+                    && (data[an_start + 2] | 32) == b'r'
+                    && (data[an_start + 3] | 32) == b't'
+                    && (data[an_start + 4] | 32) == b'i'
+                    && (data[an_start + 5] | 32) == b't'
+                    && (data[an_start + 6] | 32) == b'i'
+                    && (data[an_start + 7] | 32) == b'o'
+                    && (data[an_start + 8] | 32) == b'n'
+                    && (data[an_start + 9] | 32) == b'e'
+                    && (data[an_start + 10] | 32) == b'd' {
+                    result.partitioned = true
+                    at = next
+                    continue
+                }
+            } else if c0 == b'd' {
+                if seg_len > 6
+                    && data[an_start + 6] == b'='
+                    && (data[an_start + 1] | 32) == b'o'
+                    && (data[an_start + 2] | 32) == b'm'
+                    && (data[an_start + 3] | 32) == b'a'
+                    && (data[an_start + 4] | 32) == b'i'
+                    && (data[an_start + 5] | 32) == b'n' {
+                    let (vlo, vhi) = trim_attr_val(data, an_start + 7, semi, all_printable)
+                    if vhi > vlo {
+                        let start = if data[vlo] == b'.' {
+                            vlo + 1
+                        } else {
+                            vlo
+                        }
+                        if start < vhi {
+                            result.domain = Some(mk_span(start, vhi))
+                        }
+                    }
+                    at = next
+                    continue
+                }
+            } else if c0 == b'h' {
+                if seg_len == 8
+                    && (data[an_start + 1] | 32) == b't'
+                    && (data[an_start + 2] | 32) == b't'
+                    && (data[an_start + 3] | 32) == b'p'
+                    && (data[an_start + 4] | 32) == b'o'
+                    && (data[an_start + 5] | 32) == b'n'
+                    && (data[an_start + 6] | 32) == b'l'
+                    && (data[an_start + 7] | 32) == b'y' {
+                    result.http_only = true
+                    at = next
+                    continue
+                }
+            } else if c0 == b's' {
+                if seg_len == 6
+                    && (data[an_start + 1] | 32) == b'e'
+                    && (data[an_start + 2] | 32) == b'c'
+                    && (data[an_start + 3] | 32) == b'u'
+                    && (data[an_start + 4] | 32) == b'r'
+                    && (data[an_start + 5] | 32) == b'e' {
+                    result.secure = true
+                    at = next
+                    continue
+                } else if seg_len > 8
+                    && data[an_start + 8] == b'='
+                    && (data[an_start + 1] | 32) == b'a'
+                    && (data[an_start + 2] | 32) == b'm'
+                    && (data[an_start + 3] | 32) == b'e'
+                    && (data[an_start + 4] | 32) == b's'
+                    && (data[an_start + 5] | 32) == b'i'
+                    && (data[an_start + 6] | 32) == b't'
+                    && (data[an_start + 7] | 32) == b'e' {
+                    let (vlo, vhi) = trim_attr_val(data, an_start + 9, semi, all_printable)
+                    match vhi - vlo {
+                        3 => if (data[vlo] | 32) == b'l'
+                            && (data[vlo + 1] | 32) == b'a'
+                            && (data[vlo + 2] | 32) == b'x' {
+                            result.same_site = Some(Lax)
+                        },
+                        4 => if (data[vlo] | 32) == b'n'
+                            && (data[vlo + 1] | 32) == b'o'
+                            && (data[vlo + 2] | 32) == b'n'
+                            && (data[vlo + 3] | 32) == b'e' {
+                            result.same_site = Some(SameSiteNone)
+                        },
+                        6 => if (data[vlo] | 32) == b's'
+                            && (data[vlo + 1] | 32) == b't'
+                            && (data[vlo + 2] | 32) == b'r'
+                            && (data[vlo + 3] | 32) == b'i'
+                            && (data[vlo + 4] | 32) == b'c'
+                            && (data[vlo + 5] | 32) == b't' {
+                            result.same_site = Some(Strict)
+                        },
+                        _ => {},
+                    }
+                    at = next
+                    continue
+                }
+            } else if c0 == b'm' {
+                if seg_len > 7
+                    && data[an_start + 7] == b'='
+                    && (data[an_start + 1] | 32) == b'a'
+                    && (data[an_start + 2] | 32) == b'x'
+                    && data[an_start + 3] == b'-'
+                    && (data[an_start + 4] | 32) == b'a'
+                    && (data[an_start + 5] | 32) == b'g'
+                    && (data[an_start + 6] | 32) == b'e' {
+                    let (vlo, vhi) = trim_attr_val(data, an_start + 8, semi, all_printable)
+                    if let Some(seconds) = parse_max_age_saturating(data, mk_span(vlo, vhi)) {
+                        result.max_age = Some(seconds)
+                    }
+                    at = next
+                    continue
+                }
+            } else if c0 == b'e' {
+                if seg_len > 7
+                    && data[an_start + 7] == b'='
+                    && (data[an_start + 1] | 32) == b'x'
+                    && (data[an_start + 2] | 32) == b'p'
+                    && (data[an_start + 3] | 32) == b'i'
+                    && (data[an_start + 4] | 32) == b'r'
+                    && (data[an_start + 5] | 32) == b'e'
+                    && (data[an_start + 6] | 32) == b's' {
+                    let (vlo, vhi) = trim_attr_val(data, an_start + 8, semi, all_printable)
+                    if let Some(stamp) = cookie_date(data, mk_span(vlo, vhi)) {
+                        result.expires = Some(stamp)
+                    }
+                    at = next
+                    continue
+                }
+            }
+            parse_set_cookie_attr_slow(data, an_start, semi, all_printable, mut result)
+        }
+        at = next
+    }
+    result
+}
+
+pub fn parse_set_cookie(data: Bytes) -> Result[SetCookie, Error] noalloc {
     let n = list.len(data)
-    let (first, first_next) = next_piece(data, 0)
-    let pair = pair_at(data, first, true, !relaxed_pair)?
-    let mut result = SetCookie(
-        name: pair.name,
-        value: pair.value,
+    let name_start = if n > 0 && (data[0] == b' ' || data[0] == 9) {
+        skip_ows(data, 0, n)
+    } else {
+        0
+    }
+    let mut p = name_start
+    while p < n && (CHAR_CLASS[data[p]] & CLS_TOKEN) != 0 {
+        p += 1
+    }
+    let name_end = p
+    if name_end == name_start {
+        check_no_ctl(data)?
+        return Error(Invalid(name_start))
+    }
+    if p < n && data[p] != b'=' {
+        p = skip_ows(data, p, n)
+    }
+    if p >= n || data[p] != b'=' {
+        check_no_ctl(data)?
+        return Error(Invalid(name_start))
+    }
+    let after_eq = p + 1
+    let val_start = if after_eq < n && (data[after_eq] == b' ' || data[after_eq] == 9) {
+        skip_ows(data, after_eq, n)
+    } else {
+        after_eq
+    }
+    let (value, at) = if val_start >= n || data[val_start] == b';' {
+        (
+            mk_span(after_eq, after_eq),
+            if val_start < n {
+                val_start + 1
+            } else {
+                n
+            },
+        )
+    } else if data[val_start] == b'"' {
+        let close = scan_cookie_octets(data, val_start + 1, n)
+        if close >= n || data[close] != b'"' {
+            check_no_ctl(data)?
+            return Error(Invalid(val_start))
+        }
+        let val_end = close + 1
+        let after = if val_end < n && (data[val_end] == b' ' || data[val_end] == 9) {
+            skip_ows(data, val_end, n)
+        } else {
+            val_end
+        }
+        if after < n && data[after] != b';' {
+            check_no_ctl(data)?
+            return Error(Invalid(val_start))
+        }
+        (
+            mk_span(val_start, val_end),
+            if after < n {
+                after + 1
+            } else {
+                n
+            },
+        )
+    } else {
+        let val_end = scan_cookie_octets(data, val_start, n)
+        let after = if val_end < n && (data[val_end] == b' ' || data[val_end] == 9) {
+            skip_ows(data, val_end, n)
+        } else {
+            val_end
+        }
+        if after < n && data[after] != b';' {
+            check_no_ctl(data)?
+            return Error(Invalid(val_start))
+        }
+        (
+            mk_span(val_start, val_end),
+            if after < n {
+                after + 1
+            } else {
+                n
+            },
+        )
+    }
+    let base = SetCookie(
+        name: mk_span(name_start, name_end),
+        value: value,
         expires: None,
         max_age: None,
         domain: None,
@@ -489,83 +1325,45 @@ fn parse_set_cookie_mode(data: Bytes, relaxed_pair: bool) -> Result[SetCookie, E
         same_site: None,
         partitioned: false,
     )
-    let mut at = first_next
-    while at < n {
-        let (av, next) = next_piece(data, at)
-        let (an, aval) = match list.find_byte(data, av.start, av.end, b'=') {
-            Some(pos) => (trim_wsp(data, av.start, pos), trim_wsp(data, pos + 1, av.end)),
-            None => (av, mk_span(av.end, av.end)),
-        }
-        match span_len(an) {
-            4 => if eq_ascii_span(data, an, b"path") {
-                result.path = if valid_path(data, aval) {
-                    Some(aval)
-                } else {
-                    None
-                }
-            },
-            6 => if eq_ascii_span(data, an, b"domain") {
-                if span_len(aval) != 0 {
-                    let start = if data[aval.start] == b'.' {
-                        aval.start + 1
-                    } else {
-                        aval.start
-                    }
-                    if start < aval.end {
-                        result.domain = Some(mk_span(start, aval.end))
-                    }
-                }
-            } else if eq_ascii_span(data, an, b"secure") {
-                result.secure = true
-            },
-            7 => if eq_ascii_span(data, an, b"expires") {
-                if let Some(stamp) = cookie_date(data, aval) {
-                    result.expires = Some(stamp)
-                }
-            } else if eq_ascii_span(data, an, b"max-age") {
-                if let Some(seconds) = parse_max_age_saturating(data, aval) {
-                    result.max_age = Some(seconds)
-                }
-            },
-            8 => if eq_ascii_span(data, an, b"httponly") {
-                result.http_only = true
-            } else if eq_ascii_span(data, an, b"samesite") {
-                match span_len(aval) {
-                    3 => if eq_ascii_span(data, aval, b"lax") {
-                        result.same_site = Some(Lax)
-                    },
-                    4 => if eq_ascii_span(data, aval, b"none") {
-                        result.same_site = Some(SameSiteNone)
-                    },
-                    6 => if eq_ascii_span(data, aval, b"strict") {
-                        result.same_site = Some(Strict)
-                    },
-                    _ => {},
-                }
-            },
-            11 => if eq_ascii_span(data, an, b"partitioned") {
-                result.partitioned = true
-            },
-            _ => {},
-        }
-        at = next
+    if at >= n {
+        return Ok(base)
     }
-    Ok(result)
-}
-
-pub fn parse_set_cookie(data: Bytes) -> Result[SetCookie, Error] noalloc {
-    parse_set_cookie_mode(data, false)
+    let all_printable = check_no_ctl_and_ascii_from(data, at)?
+    Ok(parse_set_cookie_attrs(data, at, n, base, all_printable))
 }
 
 fn parse_set_cookie_for_jar(data: Bytes) -> Result[SetCookie, Error] noalloc {
-    parse_set_cookie_mode(data, true)
-}
-
-fn span_to_string(data: Bytes, s: Span) -> Result[String, Error] {
-    match string.view_utf8(list.slice(data, s.start, s.end)) {
-        Some(text) => Ok(string.from(text)),
-        None => Error(Invalid(s.start)),
+    let all_printable = check_no_ctl_and_ascii_from(data, 0)?
+    let n = list.len(data)
+    let first_end = match list.find_byte(data, 0, n, b';') {
+        Some(i) => i,
+        None => n,
     }
+    let first = trim_wsp(data, 0, first_end)
+    let Some(eq) = list.find_byte(data, first.start, first.end, b'=') else {
+        return Error(Invalid(first.start))
+    }
+    let name = trim_wsp(data, first.start, eq)
+    if span_len(name) == 0 {
+        return Error(Invalid(name.start))
+    }
+    let value = trim_wsp(data, eq + 1, first.end)
+    let base = SetCookie(
+        name: name,
+        value: value,
+        expires: None,
+        max_age: None,
+        domain: None,
+        path: None,
+        secure: false,
+        http_only: false,
+        same_site: None,
+        partitioned: false,
+    )
+    if first_end >= n {
+        return Ok(base)
+    }
+    Ok(parse_set_cookie_attrs(data, first_end + 1, n, base, all_printable))
 }
 
 fn ascii_lowercase(s: String) -> String {
@@ -574,55 +1372,339 @@ fn ascii_lowercase(s: String) -> String {
     take out
 }
 
-fn set_cookie_to_owned(data: Bytes, sc: SetCookie) -> Result[Cookie, Error] {
-    let name = span_to_string(data, sc.name)?
-    let value = span_to_string(data, sc.value)?
-    let domain = match sc.domain {
-        Some(d) => {
-            let mut text = span_to_string(data, d)?
-            string.make_ascii_lower(mut text)
-            Some(take text)
-        },
-        None => None,
+fn has_ascii_upper_range(b: Bytes, start: u64, end: u64) -> bool noalloc {
+    let n = int.wrapping_sub(end, start)
+    if n >= 16 {
+        let a_cap: Simd[u8, 16] = simd.splat(b'A')
+        let twenty_six: Simd[u8, 16] = simd.splat(26u8)
+        let mut p = start
+        while int.wrapping_add(p, 16) < end {
+            let v: Simd[u8, 16] = list.lanes(b, p)
+            if simd.any(simd.lt(simd.wrapping_sub(v, a_cap), twenty_six)) {
+                return true
+            }
+            p = int.wrapping_add(p, 16)
+        }
+        let tail: Simd[u8, 16] = list.lanes(b, int.wrapping_sub(end, 16))
+        return simd.any(simd.lt(simd.wrapping_sub(tail, a_cap), twenty_six))
     }
-    let path = match sc.path {
-        Some(p) => Some(span_to_string(data, p)?),
-        None => None,
+    let mut p = start
+    while p < end {
+        if int.wrapping_sub(b[p], b'A') < 26 {
+            return true
+        }
+        p += 1
+    }
+    false
+}
+
+fn has_ascii_upper(s: String) -> bool noalloc {
+    let b = string.as_bytes(s)
+    has_ascii_upper_range(b, 0, list.len(b))
+}
+
+fn parse_set_cookie_owned_packed(data: Bytes, sc: SetCookie) -> Result[Cookie, Error] {
+    let name_slice = list.slice(data, sc.name.start, sc.name.end)
+    let val_slice = list.slice(data, sc.value.start, sc.value.end)
+    let (has_domain, dom_start_src, dom_end_src) = match sc.domain {
+        Some(d) => (true, d.start, d.end),
+        None => (false, 0u64, 0u64),
+    }
+    let (has_path, path_start_src, path_end_src) = match sc.path {
+        Some(p) => (true, p.start, p.end),
+        None => (false, 0u64, 0u64),
+    }
+    let name_len = sc.name.end - sc.name.start
+    let val_len = sc.value.end - sc.value.start
+    let dom_len = dom_end_src - dom_start_src
+    let path_len = path_end_src - path_start_src
+    let total = name_len + val_len + dom_len + path_len
+    let mut raw: Bytes = list.with_capacity(total)
+    list.append(mut raw, name_slice)
+    list.append(mut raw, val_slice)
+    let val_end = name_len + val_len
+    let dom_end = val_end + dom_len
+    if has_domain {
+        list.append(mut raw, list.slice(data, dom_start_src, dom_end_src))
+        for i in val_end .. dom_end {
+            let b = raw[i]
+            if int.wrapping_sub(b, b'A') < 26 {
+                raw[i] = b | 32
+            }
+        }
+    }
+    let path_end = dom_end + path_len
+    if has_path {
+        list.append(mut raw, list.slice(data, path_start_src, path_end_src))
+    }
+    let Ok(buf) = string.from_utf8(take raw) else {
+        return Error(Invalid(dom_start_src))
     }
     Ok(Cookie(
-        name: take name,
-        value: take value,
+        buf: take buf,
+        name_start: 0,
+        name_end: name_len,
+        val_start: name_len,
+        val_end: val_end,
+        dom_start: val_end,
+        dom_end: dom_end,
+        path_start: dom_end,
+        path_end: path_end,
+        flags: pack_cookie_flags(
+            has_domain,
+            has_path,
+            sc.secure,
+            sc.http_only,
+            sc.same_site,
+            sc.partitioned,
+        ),
         expires: sc.expires,
         max_age: sc.max_age,
-        domain: take domain,
-        path: take path,
-        secure: sc.secure,
-        http_only: sc.http_only,
-        same_site: sc.same_site,
-        partitioned: sc.partitioned,
     ))
 }
 
 /// Parses a `Set-Cookie` field into an owned `Cookie` value.
 pub fn parse_set_cookie_owned(data: Bytes) -> Result[Cookie, Error] {
     let sc = parse_set_cookie(data)?
-    set_cookie_to_owned(data, sc)
+    let (has_domain, dom_start, dom_end) = match sc.domain {
+        Some(d) => (true, d.start, d.end),
+        None => (false, 0u64, 0u64),
+    }
+    let (has_path, path_start, path_end) = match sc.path {
+        Some(p) => (true, p.start, p.end),
+        None => (false, 0u64, 0u64),
+    }
+    if let Some(text) = string.view_utf8(data) {
+        if !has_domain || !has_ascii_upper_range(data, dom_start, dom_end) {
+            return Ok(Cookie(
+                buf: string.from(text),
+                name_start: sc.name.start,
+                name_end: sc.name.end,
+                val_start: sc.value.start,
+                val_end: sc.value.end,
+                dom_start: dom_start,
+                dom_end: dom_end,
+                path_start: path_start,
+                path_end: path_end,
+                flags: pack_cookie_flags(
+                    has_domain,
+                    has_path,
+                    sc.secure,
+                    sc.http_only,
+                    sc.same_site,
+                    sc.partitioned,
+                ),
+                expires: sc.expires,
+                max_age: sc.max_age,
+            ))
+        }
+    }
+    parse_set_cookie_owned_packed(data, sc)
 }
 
 /// Constructs an owned `Cookie` with default (unset) attributes.
 pub fn new_cookie(name: String, value: String) -> Cookie {
+    let nlen = string.byte_len(name)
+    let vlen = string.byte_len(value)
+    let mut buf = string.with_capacity(nlen + vlen)
+    string.push(mut buf, name)
+    string.push(mut buf, value)
+    let val_end = nlen + vlen
     Cookie(
-        name: string.from(name),
-        value: string.from(value),
+        buf: take buf,
+        name_start: 0,
+        name_end: nlen,
+        val_start: nlen,
+        val_end: val_end,
+        dom_start: val_end,
+        dom_end: val_end,
+        path_start: val_end,
+        path_end: val_end,
+        flags: 0,
         expires: None,
         max_age: None,
-        domain: None,
-        path: None,
-        secure: false,
-        http_only: false,
-        same_site: None,
-        partitioned: false,
     )
+}
+
+pub fn cookie_name(c: Cookie) -> View[String] in c noalloc {
+    string.slice(c.buf, c.name_start, c.name_end)
+}
+
+pub fn cookie_value(c: Cookie) -> View[String] in c noalloc {
+    string.slice(c.buf, c.val_start, c.val_end)
+}
+
+pub fn cookie_domain(c: Cookie) -> Option[View[String]] in c noalloc {
+    if (c.flags & CF_DOMAIN) != 0 {
+        Some(string.slice(c.buf, c.dom_start, c.dom_end))
+    } else {
+        None
+    }
+}
+
+pub fn cookie_path(c: Cookie) -> Option[View[String]] in c noalloc {
+    if (c.flags & CF_PATH) != 0 {
+        Some(string.slice(c.buf, c.path_start, c.path_end))
+    } else {
+        None
+    }
+}
+
+pub fn cookie_expires(c: Cookie) -> Option[std.time.Timestamp] noalloc {
+    c.expires
+}
+
+pub fn cookie_max_age(c: Cookie) -> Option[i64] noalloc {
+    c.max_age
+}
+
+pub fn cookie_secure(c: Cookie) -> bool noalloc {
+    (c.flags & CF_SECURE) != 0
+}
+
+pub fn cookie_http_only(c: Cookie) -> bool noalloc {
+    (c.flags & CF_HTTP_ONLY) != 0
+}
+
+pub fn cookie_same_site(c: Cookie) -> Option[SameSite] noalloc {
+    match c.flags & CF_SS_MASK {
+        32 => Some(Lax),
+        64 => Some(Strict),
+        96 => Some(SameSiteNone),
+        _ => None,
+    }
+}
+
+pub fn cookie_partitioned(c: Cookie) -> bool noalloc {
+    (c.flags & CF_PARTITIONED) != 0
+}
+
+fn rebuild_cookie_buf(
+    mut c: Cookie,
+    new_domain: Option[String],
+    replace_domain: bool,
+    new_path: Option[String],
+    replace_path: bool,
+) {
+    let old_has_dom = (c.flags & CF_DOMAIN) != 0
+    let old_has_path = (c.flags & CF_PATH) != 0
+    let has_dom = if replace_domain {
+        new_domain != None
+    } else {
+        old_has_dom
+    }
+    let has_path = if replace_path {
+        new_path != None
+    } else {
+        old_has_path
+    }
+    let dom_len = if replace_domain {
+        match new_domain {
+            Some(d) => string.byte_len(d),
+            None => 0,
+        }
+    } else if old_has_dom {
+        c.dom_end - c.dom_start
+    } else {
+        0
+    }
+    let path_len = if replace_path {
+        match new_path {
+            Some(p) => string.byte_len(p),
+            None => 0,
+        }
+    } else if old_has_path {
+        c.path_end - c.path_start
+    } else {
+        0
+    }
+    let name_len = c.name_end - c.name_start
+    let val_len = c.val_end - c.val_start
+    let val_end = name_len + val_len
+    let mut out = string.with_capacity(val_end + dom_len + path_len)
+    string.push(mut out, string.slice(c.buf, c.name_start, c.name_end))
+    string.push(mut out, string.slice(c.buf, c.val_start, c.val_end))
+    if replace_domain {
+        if let Some(d) = new_domain {
+            string.push(mut out, d)
+        }
+    } else if old_has_dom {
+        string.push(mut out, string.slice(c.buf, c.dom_start, c.dom_end))
+    }
+    if replace_path {
+        if let Some(p) = new_path {
+            string.push(mut out, p)
+        }
+    } else if old_has_path {
+        string.push(mut out, string.slice(c.buf, c.path_start, c.path_end))
+    }
+    c.buf = take out
+    c.name_start = 0
+    c.name_end = name_len
+    c.val_start = name_len
+    c.val_end = val_end
+    c.dom_start = val_end
+    c.dom_end = val_end + dom_len
+    c.path_start = val_end + dom_len
+    c.path_end = val_end + dom_len + path_len
+    let mut flags = c.flags & (255u8 ^ (CF_DOMAIN | CF_PATH))
+    if has_dom {
+        flags = flags | CF_DOMAIN
+    }
+    if has_path {
+        flags = flags | CF_PATH
+    }
+    c.flags = flags
+}
+
+pub fn set_cookie_domain(mut c: Cookie, domain: Option[String]) {
+    rebuild_cookie_buf(mut c, domain, true, None, false)
+}
+
+pub fn set_cookie_path(mut c: Cookie, path: Option[String]) {
+    rebuild_cookie_buf(mut c, None, false, path, true)
+}
+
+pub fn set_cookie_expires(mut c: Cookie, expires: Option[std.time.Timestamp]) noalloc {
+    c.expires = expires
+}
+
+pub fn set_cookie_max_age(mut c: Cookie, max_age: Option[i64]) noalloc {
+    c.max_age = max_age
+}
+
+pub fn set_cookie_secure(mut c: Cookie, secure: bool) noalloc {
+    c.flags = if secure {
+        c.flags | CF_SECURE
+    } else {
+        c.flags & (255u8 ^ CF_SECURE)
+    }
+}
+
+pub fn set_cookie_http_only(mut c: Cookie, http_only: bool) noalloc {
+    c.flags = if http_only {
+        c.flags | CF_HTTP_ONLY
+    } else {
+        c.flags & (255u8 ^ CF_HTTP_ONLY)
+    }
+}
+
+pub fn set_cookie_same_site(mut c: Cookie, same_site: Option[SameSite]) noalloc {
+    let ss: u8 = match same_site {
+        None => 0,
+        Some(Lax) => 32,
+        Some(Strict) => 64,
+        Some(SameSiteNone) => 96,
+    }
+    c.flags = (c.flags & (255u8 ^ CF_SS_MASK)) | ss
+}
+
+pub fn set_cookie_partitioned(mut c: Cookie, partitioned: bool) noalloc {
+    c.flags = if partitioned {
+        c.flags | CF_PARTITIONED
+    } else {
+        c.flags & (255u8 ^ CF_PARTITIONED)
+    }
 }
 
 fn validate_prefixes_flags(
@@ -632,19 +1714,21 @@ fn validate_prefixes_flags(
     secure: bool,
     partitioned: bool,
 ) -> Result[(), Error] noalloc {
-    if starts_with_ascii_ci(name, b"__host-") {
-        if !secure {
-            return Error(PrefixViolation(HostRequiresSecure))
-        }
-        if has_domain {
-            return Error(PrefixViolation(HostForbidsDomain))
-        }
-        if !path_is_root {
-            return Error(PrefixViolation(HostRequiresRootPath))
-        }
-    } else if starts_with_ascii_ci(name, b"__secure-") {
-        if !secure {
-            return Error(PrefixViolation(SecureRequiresSecure))
+    if list.len(name) >= 7 && name[0] == b'_' && name[1] == b'_' {
+        if is_host_prefix(name) {
+            if !secure {
+                return Error(PrefixViolation(HostRequiresSecure))
+            }
+            if has_domain {
+                return Error(PrefixViolation(HostForbidsDomain))
+            }
+            if !path_is_root {
+                return Error(PrefixViolation(HostRequiresRootPath))
+            }
+        } else if is_secure_prefix(name) {
+            if !secure {
+                return Error(PrefixViolation(SecureRequiresSecure))
+            }
         }
     }
     if partitioned && !secure {
@@ -663,7 +1747,7 @@ pub fn validate_prefixes(
     partitioned: bool,
 ) -> Result[(), Error] noalloc {
     let path_is_root = match path {
-        Some(p) => p == b"/",
+        Some(p) => list.len(p) == 1 && p[0] == b'/',
         None => false,
     }
     validate_prefixes_flags(name, domain != None, path_is_root, secure, partitioned)
@@ -673,7 +1757,7 @@ pub fn validate_prefixes(
 pub fn validate_set_cookie(data: Bytes, c: SetCookie) -> Result[(), Error] noalloc {
     let name = list.slice(data, c.name.start, c.name.end)
     let path_is_root = match c.path {
-        Some(p) => list.slice(data, p.start, p.end) == b"/",
+        Some(p) => p.end - p.start == 1 && data[p.start] == b'/',
         None => false,
     }
     validate_prefixes_flags(name, c.domain != None, path_is_root, c.secure, c.partitioned)
@@ -681,22 +1765,22 @@ pub fn validate_set_cookie(data: Bytes, c: SetCookie) -> Result[(), Error] noall
 
 /// Validates prefix and CHIPS rules on an owned `Cookie`.
 pub fn validate_cookie(c: Cookie) -> Result[(), Error] noalloc {
-    let path_is_root = match c.path {
-        Some(p) => p == "/",
-        None => false,
-    }
+    let raw = string.as_bytes(c.buf)
+    let name = list.slice(raw, c.name_start, c.name_end)
+    let has_path = (c.flags & CF_PATH) != 0
+    let path_is_root = has_path && (c.path_end - c.path_start == 1) && raw[c.path_start] == b'/'
     validate_prefixes_flags(
-        string.as_bytes(c.name),
-        c.domain != None,
+        name,
+        (c.flags & CF_DOMAIN) != 0,
         path_is_root,
-        c.secure,
-        c.partitioned,
+        (c.flags & CF_SECURE) != 0,
+        (c.flags & CF_PARTITIONED) != 0,
     )
 }
 
 /// Fresh `Cookie` request header writer state.
 pub fn cookie_writer() -> CookieWriter noalloc {
-    std.http_cookie.cookie_writer()
+    CookieWriter(started: false)
 }
 
 /// Appends `name=value` to a `Cookie` request header field, preceded by `; `
@@ -707,14 +1791,82 @@ pub fn write_cookie_pair(
     name: Bytes,
     value: Bytes,
 ) -> Result[(), Error] {
-    match std.http_cookie.write_cookie_pair(mut w, mut out, name, value) {
-        Ok(()) => Ok(()),
-        Error(e) => {
+    let nlen = list.len(name)
+    let vlen = list.len(value)
+    if !valid_name_slice(name, 0, nlen) || !valid_value_slice(value, 0, vlen) {
+        check_no_ctl(name)?
+        check_no_ctl(value)?
+        return Error(Invalid(0))
+    }
+    let delimiters: u64 = if w.started {
+        3
+    } else {
+        1
+    }
+    list.reserve(mut out, nlen + vlen + delimiters)
+    if w.started {
+        let _ = list.push(mut out, b';')
+        let _ = list.push(mut out, b' ')
+    }
+    list.append(mut out, name)
+    let _ = list.push(mut out, b'=')
+    list.append(mut out, value)
+    w.started = true
+    Ok(())
+}
+
+/// Appends all `(name, value)` pairs to a `Cookie` request header field,
+/// separated by `; `. Validates every pair and leaves `out` and `w` unchanged
+/// on any error.
+pub fn write_cookie_pairs(
+    mut w: CookieWriter,
+    mut out: Bytes,
+    pairs: List[(Bytes, Bytes)],
+) -> Result[(), Error] {
+    let count = list.len(pairs)
+    if count == 0 {
+        return Ok(())
+    }
+    let orig_len = list.len(out)
+    let orig_started = w.started
+    for i in 0u64 .. count {
+        let (name, value) = view pairs[i]
+        let nlen = list.len(name)
+        let vlen = list.len(value)
+        let name_ok = if nlen == 1 {
+            (CHAR_CLASS[name[0]] & CLS_TOKEN) != 0
+        } else {
+            valid_name_slice(name, 0, nlen)
+        }
+        if !name_ok || !valid_value_slice(value, 0, vlen) {
+            list.truncate(mut out, orig_len)
+            w.started = orig_started
             check_no_ctl(name)?
             check_no_ctl(value)?
-            Error(map_std_error(take e))
-        },
+            return Error(Invalid(0))
+        }
+        let extra: u64 = if w.started {
+            3
+        } else {
+            1
+        }
+        if list.capacity(out) - list.len(out) < nlen + vlen + extra {
+            list.reserve(mut out, nlen + vlen + extra)
+        }
+        if w.started {
+            let _ = list.push(mut out, b';')
+            let _ = list.push(mut out, b' ')
+        }
+        if nlen == 1 {
+            let _ = list.push(mut out, name[0])
+        } else {
+            list.append(mut out, name)
+        }
+        let _ = list.push(mut out, b'=')
+        list.append(mut out, value)
+        w.started = true
     }
+    Ok(())
 }
 
 fn check_expiry(
@@ -727,12 +1879,147 @@ fn check_expiry(
         }
     }
     if let Some(stamp) = expires {
-        let Some(c) = std.time.civil(stamp, 0) else {
+        if std.time.unix_secs(stamp) < MIN_COOKIE_EXPIRY_UNIX_SECS {
             return Error(Invalid(0))
         }
-        if std.time.year(std.time.date_of(c)) < 1601 {
-            return Error(Invalid(0))
+    }
+    Ok(())
+}
+
+fn write_set_cookie_views(
+    mut out: Bytes,
+    name: Bytes,
+    value: Bytes,
+    has_domain: bool,
+    domain: Bytes,
+    has_path: bool,
+    path: Bytes,
+    expires: Option[std.time.Timestamp],
+    max_age: Option[i64],
+    secure: bool,
+    http_only: bool,
+    same_site: Option[SameSite],
+    partitioned: bool,
+) -> Result[(), Error] {
+    let nlen = list.len(name)
+    let vlen = list.len(value)
+    let mut grammar_ok = valid_name_slice(name, 0, nlen) && valid_value_slice(value, 0, vlen)
+    if grammar_ok && has_domain {
+        grammar_ok = valid_domain_slice(domain, 0, list.len(domain))
+    }
+    if grammar_ok && has_path {
+        grammar_ok = valid_path_slice(path, 0, list.len(path))
+    }
+    if !grammar_ok {
+        check_no_ctl(name)?
+        check_no_ctl(value)?
+        if has_domain {
+            check_no_ctl(domain)?
         }
+        if has_path {
+            check_no_ctl(path)?
+        }
+        return Error(Invalid(0))
+    }
+    check_expiry(max_age, expires)?
+    let path_is_root = has_path && list.len(path) == 1 && path[0] == b'/'
+    if (nlen >= 7 && name[0] == b'_' && name[1] == b'_') || partitioned {
+        validate_prefixes_flags(name, has_domain, path_is_root, secure, partitioned)?
+    }
+    if !has_domain
+        && !has_path
+        && expires == None
+        && max_age == None
+        && !secure
+        && !http_only
+        && same_site == None
+        && !partitioned {
+        list.reserve(mut out, nlen + 1 + vlen)
+        list.append(mut out, name)
+        let _ = list.push(mut out, b'=')
+        list.append(mut out, value)
+        return Ok(())
+    }
+    let mut size = nlen + 1 + vlen
+    if expires != None {
+        size += 10 + std.http_date.DATE_BYTES
+    }
+    if has_domain {
+        size += 9 + list.len(domain)
+    }
+    if has_path {
+        size += 7 + list.len(path)
+    }
+    if secure {
+        size += 8
+    }
+    if http_only {
+        size += 10
+    }
+    if let Some(site) = same_site {
+        size += 11
+            + match site {
+                Lax => 3,
+                Strict => 6,
+                SameSiteNone => 4,
+            }
+    }
+    if partitioned {
+        size += 13
+    }
+    if let Some(v) = max_age {
+        let mut digits: Inline[u8, 64] = [0; 64]
+        let age: u64 = int.narrow(v)
+        let age_start = int.radix_digits(age, 10, mut digits)
+        size += 10 + 64 - age_start
+        list.reserve(mut out, size)
+        list.append(mut out, name)
+        let _ = list.push(mut out, b'=')
+        list.append(mut out, value)
+        if let Some(stamp) = expires {
+            list.append(mut out, string.as_bytes("; Expires="))
+            std.http_date.push(mut out, stamp)
+        }
+        list.append(mut out, string.as_bytes("; Max-Age="))
+        let _ = bytebuf.append_inline(mut out, digits, age_start, 64)
+    } else {
+        list.reserve(mut out, size)
+        list.append(mut out, name)
+        let _ = list.push(mut out, b'=')
+        list.append(mut out, value)
+        if let Some(stamp) = expires {
+            list.append(mut out, string.as_bytes("; Expires="))
+            std.http_date.push(mut out, stamp)
+        }
+    }
+    if has_domain {
+        list.append(mut out, string.as_bytes("; Domain="))
+        list.append(mut out, domain)
+    }
+    if has_path {
+        list.append(mut out, string.as_bytes("; Path="))
+        list.append(mut out, path)
+    }
+    if secure {
+        list.append(mut out, string.as_bytes("; Secure"))
+    }
+    if http_only {
+        list.append(mut out, string.as_bytes("; HttpOnly"))
+    }
+    if let Some(site) = same_site {
+        list.append(
+            mut out,
+            string.as_bytes(
+                match site {
+                    Lax => "; SameSite=Lax",
+                    Strict => "; SameSite=Strict",
+                    SameSiteNone => "; SameSite=None",
+                },
+            ),
+        )
+    }
+    if partitioned {
+        list.append(mut out, string.as_bytes("; Partitioned"))
     }
     Ok(())
 }
@@ -754,90 +2041,128 @@ pub fn write_set_cookie(
     same_site: Option[SameSite],
     partitioned: bool,
 ) -> Result[(), Error] {
-    check_expiry(max_age, expires)?
-    if let Error(err) = validate_prefixes(name, domain, path, secure, partitioned) {
-        check_no_ctl(name)?
-        check_no_ctl(value)?
-        if let Some(v) = domain {
-            check_no_ctl(v)?
-        }
-        if let Some(v) = path {
-            check_no_ctl(v)?
-        }
-        let mut probe: Bytes = list.new()
-        let mut w = std.http_cookie.cookie_writer()
-        std.http_cookie.write_cookie_pair(mut w, mut probe, name, value) ?=> map_std_error
-        list.clear(mut probe)
-        std.http_cookie.write_set_cookie(
-            mut probe,
-            b"k",
-            b"v",
-            domain,
-            path,
-            None,
-            max_age,
-            false,
-            false,
-            None,
-        )
-            ?=> map_std_error
-        return Error(err)
-    }
-    match std.http_cookie.write_set_cookie(
-        mut out,
-        name,
-        value,
-        domain,
-        path,
-        expires,
-        max_age,
-        secure,
-        http_only,
-        same_site,
-    ) {
-        Ok(()) => {
-            if partitioned {
-                list.append(mut out, b"; Partitioned")
-            }
-            Ok(())
-        },
-        Error(e) => {
+    if domain == None
+        && path == None
+        && expires == None
+        && max_age == None
+        && !secure
+        && !http_only
+        && same_site == None
+        && !partitioned {
+        let nlen = list.len(name)
+        let vlen = list.len(value)
+        if !valid_name_slice(name, 0, nlen) || !valid_value_slice(value, 0, vlen) {
             check_no_ctl(name)?
             check_no_ctl(value)?
-            if let Some(v) = domain {
-                check_no_ctl(v)?
-            }
-            if let Some(v) = path {
-                check_no_ctl(v)?
-            }
-            Error(map_std_error(take e))
-        },
+            return Error(Invalid(0))
+        }
+        if nlen >= 7 && name[0] == b'_' && name[1] == b'_' {
+            validate_prefixes_flags(name, false, false, false, false)?
+        }
+        let need = nlen + 1 + vlen
+        if list.capacity(out) - list.len(out) < need {
+            list.reserve(mut out, need)
+        }
+        list.append(mut out, name)
+        let _ = list.push(mut out, b'=')
+        list.append(mut out, value)
+        return Ok(())
+    }
+    let empty = string.as_bytes("")
+    match (domain, path) {
+        (
+            Some(d),
+            Some(p),
+        ) => write_set_cookie_views(
+            mut out,
+            name,
+            value,
+            true,
+            d,
+            true,
+            p,
+            expires,
+            max_age,
+            secure,
+            http_only,
+            same_site,
+            partitioned,
+        ),
+        (
+            Some(d),
+            None
+        ) => write_set_cookie_views(
+            mut out,
+            name,
+            value,
+            true,
+            d,
+            false,
+            empty,
+            expires,
+            max_age,
+            secure,
+            http_only,
+            same_site,
+            partitioned,
+        ),
+        (
+            None,
+            Some(p)
+        ) => write_set_cookie_views(
+            mut out,
+            name,
+            value,
+            false,
+            empty,
+            true,
+            p,
+            expires,
+            max_age,
+            secure,
+            http_only,
+            same_site,
+            partitioned,
+        ),
+        (
+            None,
+            None
+        ) => write_set_cookie_views(
+            mut out,
+            name,
+            value,
+            false,
+            empty,
+            false,
+            empty,
+            expires,
+            max_age,
+            secure,
+            http_only,
+            same_site,
+            partitioned,
+        ),
     }
 }
 
 /// Formats an owned `Cookie` into a `Set-Cookie` header string.
 pub fn format_cookie(c: Cookie) -> Result[String, Error] {
-    let mut out: Bytes = list.new()
-    let domain = match c.domain {
-        Some(d) => Some(clone(string.as_bytes(d))),
-        None => None,
-    }
-    let path = match c.path {
-        Some(p) => Some(clone(string.as_bytes(p))),
-        None => None,
-    }
-    write_set_cookie(
+    let raw = string.as_bytes(c.buf)
+    let mut out: Bytes = list.with_capacity(list.len(raw) + 64)
+    write_set_cookie_views(
         mut out,
-        string.as_bytes(c.name),
-        string.as_bytes(c.value),
-        domain,
-        path,
+        list.slice(raw, c.name_start, c.name_end),
+        list.slice(raw, c.val_start, c.val_end),
+        (c.flags & CF_DOMAIN) != 0,
+        list.slice(raw, c.dom_start, c.dom_end),
+        (c.flags & CF_PATH) != 0,
+        list.slice(raw, c.path_start, c.path_end),
         c.expires,
         c.max_age,
-        c.secure,
-        c.http_only,
-        c.same_site,
-        c.partitioned,
+        (c.flags & CF_SECURE) != 0,
+        (c.flags & CF_HTTP_ONLY) != 0,
+        cookie_same_site(c),
+        (c.flags & CF_PARTITIONED) != 0,
     )?
     Ok(result.unwrap(string.from_utf8(take out)))
 }
@@ -852,16 +2177,15 @@ fn valid_jar_domain(data: Bytes) -> bool noalloc {
                 return false
             }
             label_len = 0
+            ends_in_hyphen = false
         } else {
             if label_len == 63
-                || !(
-                    int.is_ascii_alpha(b) || int.is_ascii_digit(b) || (b == b'-' && label_len != 0)
-                ) {
+                || ((CHAR_CLASS[b] & CLS_DOM_ALNUM) == 0 && !(b == b'-' && label_len != 0)) {
                 return false
             }
             label_len += 1
+            ends_in_hyphen = b == b'-'
         }
-        ends_in_hyphen = b == b'-'
     }
     label_len != 0 && !ends_in_hyphen
 }
@@ -883,7 +2207,7 @@ fn is_ipv4_literal(host: Bytes) -> bool noalloc {
             dots += 1
             part_len = 0
             part_val = 0
-        } else if int.is_ascii_digit(b) {
+        } else if b >= b'0' && b <= b'9' {
             part_val = part_val * 10 + int.widen(b - b'0')
             part_len += 1
             if part_len > 3 || part_val > 255 {
@@ -897,13 +2221,18 @@ fn is_ipv4_literal(host: Bytes) -> bool noalloc {
 }
 
 fn is_ip_host(host: Bytes) -> bool noalloc {
-    if list.find_byte(host, 0, list.len(host), b':') != None {
+    let n = list.len(host)
+    if n == 0 {
+        return false
+    }
+    let last = host[n - 1]
+    if last == b']' && n >= 2 && host[0] == b'[' {
         return true
     }
-    if list.len(host) >= 2 && host[0] == b'[' && host[list.len(host) - 1] == b']' {
+    if last >= b'0' && last <= b'9' && is_ipv4_literal(host) {
         return true
     }
-    is_ipv4_literal(host)
+    list.find_byte(host, 0, n, b':') != None
 }
 
 fn strip_leading_dot(b: Bytes) -> View[Bytes] in b noalloc {
@@ -947,12 +2276,11 @@ pub fn domain_matches(host: String, domain: String) -> bool noalloc {
     true
 }
 
-/// RFC 6265 §5.1.4 default path calculation for a request URI path.
-pub fn default_path(request_path: String) -> String {
+fn default_path_end(request_path: String) -> u64 noalloc {
     let raw = string.as_bytes(request_path)
     let n = list.len(raw)
     if n == 0 || raw[0] != b'/' {
-        return string.from("/")
+        return 0
     }
     let mut last_slash: u64 = 0
     for i in 1u64 .. n {
@@ -960,16 +2288,19 @@ pub fn default_path(request_path: String) -> String {
             last_slash = i
         }
     }
+    last_slash
+}
+
+/// RFC 6265 §5.1.4 default path calculation for a request URI path.
+pub fn default_path(request_path: String) -> String {
+    let last_slash = default_path_end(request_path)
     if last_slash == 0 {
         return string.from("/")
     }
     string.from(string.slice(request_path, 0, last_slash))
 }
 
-/// RFC 6265 §5.1.4 path matching.
-pub fn path_matches(request_path: String, cookie_path: String) -> bool noalloc {
-    let rp = string.as_bytes(request_path)
-    let cp = string.as_bytes(cookie_path)
+fn path_matches_bytes(rp: Bytes, cp: Bytes) -> bool noalloc {
     let rlen = list.len(rp)
     let clen = list.len(cp)
     if clen == 0 || clen > rlen {
@@ -986,20 +2317,24 @@ pub fn path_matches(request_path: String, cookie_path: String) -> bool noalloc {
     cp[clen - 1] == b'/' || rp[clen] == b'/'
 }
 
+/// RFC 6265 §5.1.4 path matching.
+pub fn path_matches(request_path: String, cookie_path: String) -> bool noalloc {
+    path_matches_bytes(string.as_bytes(request_path), string.as_bytes(cookie_path))
+}
+
 /// Creates an empty pure `CookieJar`.
 pub fn jar() -> CookieJar noalloc {
-    CookieJar(
-        entries: list.new(),
-        by_domain: map.new(),
-        domain_keys: list.new(),
-        by_seq: map.new(),
-        next_seq: 0,
-    )
+    CookieJar(buckets: list.new(), domain_index: map.new(), count: 0, secure_count: 0, next_seq: 0)
 }
 
 /// Number of cookies currently stored in `j`.
 pub fn jar_len(j: CookieJar) -> u64 noalloc {
-    list.len(j.entries)
+    j.count
+}
+
+/// Number of distinct domains currently indexed in `j`.
+pub fn jar_domain_count(j: CookieJar) -> u64 noalloc {
+    list.len(j.buckets)
 }
 
 fn saturating_add_i64(a: i64, b: i64) -> i64 noalloc {
@@ -1012,69 +2347,37 @@ fn saturating_add_i64(a: i64, b: i64) -> i64 noalloc {
     }
 }
 
-fn matching_index(j: CookieJar, name: String, domain: String, path: String) -> Option[u64] {
-    let Some(bucket) = map.get(j.by_domain, domain) else {
-        return None
-    }
-    for seq in bucket {
-        let Some(i) = map.get(j.by_seq, seq) else {
-            continue
-        }
-        let c = view j.entries[i]
-        if c.name == name && c.path == path {
-            return Some(i)
-        }
-    }
-    None
+fn stored_name(c: StoredCookie) -> View[String] in c noalloc {
+    string.slice(c.buf, 0, c.name_end)
 }
 
-fn index_insert(mut j: CookieJar, domain: String, seq: u64) {
-    if map.get(j.by_domain, domain) == None {
-        let key = string.from(domain)
-        map.insert(mut j.by_domain, string.from(key), list.new())
-        list.push(mut j.domain_keys, take key)
-    }
-    let _ = map.update(
-        mut j.by_domain,
-        domain,
-        scoped fn(mut bucket: List[u64]) {
-            list.push(mut bucket, seq)
-        },
-    )
+fn stored_value(c: StoredCookie) -> View[String] in c noalloc {
+    string.slice(c.buf, c.name_end, c.val_end)
 }
 
-fn index_remove(mut j: CookieJar, domain: String, seq: u64) {
-    let _ = map.update(
-        mut j.by_domain,
-        domain,
-        scoped fn(mut bucket: List[u64]) {
-            let mut i = 0u64
-            while i < list.len(bucket) {
-                if bucket[i] == seq {
-                    let _ = list.swap_remove(mut bucket, i)
-                    return
-                }
-                i += 1
-            }
-        },
-    )
-    if let Some(bucket) = map.get(j.by_domain, domain) {
-        if list.len(bucket) == 0 {
-            let _ = map.remove(mut j.by_domain, domain)
-        }
+fn stored_path(c: StoredCookie) -> View[String] in c noalloc {
+    string.slice(c.buf, c.val_end, c.val_end + c.path_len)
+}
+
+fn remove_empty_bucket(mut j: CookieJar, bi: u64) {
+    let last = list.len(j.buckets) - 1
+    let dom = string.from(j.buckets[bi].domain)
+    let _ = map.remove(mut j.domain_index, dom)
+    let _ = list.swap_remove(mut j.buckets, bi)
+    if bi < last {
+        let moved_dom = string.from(j.buckets[bi].domain)
+        map.insert(mut j.domain_index, take moved_dom, bi)
     }
 }
 
-fn remove_entry(mut j: CookieJar, i: u64) {
-    let old_len = list.len(j.entries)
-    let domain = string.from(j.entries[i].domain)
-    let seq = j.entries[i].creation_seq
-    index_remove(mut j, domain, seq)
-    let _ = map.remove(mut j.by_seq, seq)
-    let _ = list.swap_remove(mut j.entries, i)
-    if i < old_len - 1 {
-        let moved_seq = j.entries[i].creation_seq
-        map.insert(mut j.by_seq, moved_seq, i)
+fn remove_cookie_from_bucket(mut j: CookieJar, bi: u64, ci: u64) {
+    if j.buckets[bi].cookies[ci].secure {
+        j.secure_count -= 1
+    }
+    j.count -= 1
+    let _ = list.remove(mut j.buckets[bi].cookies, ci)
+    if list.len(j.buckets[bi].cookies) == 0 {
+        remove_empty_bucket(mut j, bi)
     }
 }
 
@@ -1091,29 +2394,173 @@ fn covers_secure(
     path: String,
     now: i64,
 ) -> bool noalloc {
-    for key in j.domain_keys {
-        let candidate_domain = view key
+    for b in j.buckets {
+        let candidate_domain = view b.domain
         if !(domain_matches(domain, candidate_domain) || domain_matches(candidate_domain, domain)) {
             continue
         }
-        let Some(bucket) = map.get(j.by_domain, candidate_domain) else {
-            continue
-        }
-        for seq in bucket {
-            let Some(i) = map.get(j.by_seq, seq) else {
+        for c in b.cookies {
+            if !c.secure {
                 continue
             }
-            let c = view j.entries[i]
             let live = match c.expiry_unix_secs {
                 Some(at) => at > now,
                 None => true,
             }
-            if live && c.secure && c.name == name && path_matches(path, c.path) {
+            if live && stored_name(c) == name && path_matches(path, stored_path(c)) {
                 return true
             }
         }
     }
     false
+}
+
+fn jar_store_canon(
+    mut j: CookieJar,
+    sc: SetCookie,
+    name_view: String,
+    val_view: String,
+    dom_canon: String,
+    host_only: bool,
+    path_view: String,
+    is_secure: bool,
+    now_unix_secs: i64,
+) -> bool {
+    let mut expired = false
+    let mut expiry: Option[i64] = None
+    if let Some(ma) = sc.max_age {
+        if ma <= 0 {
+            expired = true
+        } else {
+            expiry = Some(saturating_add_i64(now_unix_secs, ma))
+        }
+    } else if let Some(exp) = sc.expires {
+        let exp_secs = std.time.unix_secs(exp)
+        if exp_secs <= now_unix_secs {
+            expired = true
+        } else {
+            expiry = Some(exp_secs)
+        }
+    }
+    if !is_secure
+        && j.secure_count > 0
+        && covers_secure(j, name_view, dom_canon, path_view, now_unix_secs) {
+        return false
+    }
+    let name_len = string.byte_len(name_view)
+    let val_len = string.byte_len(val_view)
+    let path_len = string.byte_len(path_view)
+    if let Some(bi) = map.get(j.domain_index, dom_canon) {
+        let cookies = view j.buckets[bi].cookies
+        let n = list.len(cookies)
+        let mut found: Option[u64] = None
+        for ci in 0u64 .. n {
+            let c = view cookies[ci]
+            if c.name_end == name_len
+                && c.path_len == path_len
+                && stored_name(c) == name_view
+                && stored_path(c) == path_view {
+                found = Some(ci)
+                break
+            }
+        }
+        if let Some(ci) = found {
+            if expired {
+                remove_cookie_from_bucket(mut j, bi, ci)
+                return false
+            }
+            let old_secure = j.buckets[bi].cookies[ci].secure
+            if old_secure != sc.secure {
+                if sc.secure {
+                    j.secure_count += 1
+                } else {
+                    j.secure_count -= 1
+                }
+            }
+            string.clear(mut j.buckets[bi].cookies[ci].buf)
+            string.push(mut j.buckets[bi].cookies[ci].buf, name_view)
+            string.push(mut j.buckets[bi].cookies[ci].buf, val_view)
+            string.push(mut j.buckets[bi].cookies[ci].buf, path_view)
+            j.buckets[bi].cookies[ci].name_end = name_len
+            j.buckets[bi].cookies[ci].val_end = name_len + val_len
+            j.buckets[bi].cookies[ci].host_only = host_only
+            j.buckets[bi].cookies[ci].secure = sc.secure
+            j.buckets[bi].cookies[ci].http_only = sc.http_only
+            j.buckets[bi].cookies[ci].same_site = sc.same_site
+            j.buckets[bi].cookies[ci].partitioned = sc.partitioned
+            j.buckets[bi].cookies[ci].expiry_unix_secs = expiry
+            return true
+        }
+        if expired {
+            return false
+        }
+        let seq = j.next_seq
+        j.next_seq += 1
+        j.count += 1
+        if sc.secure {
+            j.secure_count += 1
+        }
+        let mut buf = string.with_capacity(name_len + val_len + path_len)
+        string.push(mut buf, name_view)
+        string.push(mut buf, val_view)
+        string.push(mut buf, path_view)
+        let entry = StoredCookie(
+            buf: take buf,
+            name_end: name_len,
+            val_end: name_len + val_len,
+            path_len: path_len,
+            host_only: host_only,
+            secure: sc.secure,
+            http_only: sc.http_only,
+            same_site: sc.same_site,
+            partitioned: sc.partitioned,
+            expiry_unix_secs: expiry,
+            creation_seq: seq,
+        )
+        let mut pos = list.len(j.buckets[bi].cookies)
+        while pos > 0 && j.buckets[bi].cookies[pos - 1].path_len < path_len {
+            pos -= 1
+        }
+        if pos == list.len(j.buckets[bi].cookies) {
+            list.push(mut j.buckets[bi].cookies, take entry)
+        } else {
+            list.insert(mut j.buckets[bi].cookies, pos, take entry)
+        }
+        return true
+    }
+    if expired {
+        return false
+    }
+    let seq = j.next_seq
+    j.next_seq += 1
+    j.count += 1
+    if sc.secure {
+        j.secure_count += 1
+    }
+    let mut buf = string.with_capacity(name_len + val_len + path_len)
+    string.push(mut buf, name_view)
+    string.push(mut buf, val_view)
+    string.push(mut buf, path_view)
+    let entry = StoredCookie(
+        buf: take buf,
+        name_end: name_len,
+        val_end: name_len + val_len,
+        path_len: path_len,
+        host_only: host_only,
+        secure: sc.secure,
+        http_only: sc.http_only,
+        same_site: sc.same_site,
+        partitioned: sc.partitioned,
+        expiry_unix_secs: expiry,
+        creation_seq: seq,
+    )
+    let mut bucket_cookies: List[StoredCookie] = list.with_capacity(4)
+    list.push(mut bucket_cookies, take entry)
+    let bi = list.len(j.buckets)
+    let dom_key = string.from(dom_canon)
+    map.insert(mut j.domain_index, string.from(dom_key), bi)
+    list.push(mut j.buckets, DomainBucket(domain: take dom_key, cookies: take bucket_cookies))
+    true
 }
 
 /// Processes a `Set-Cookie` header for the given request context and explicit
@@ -1165,16 +2612,18 @@ pub fn jar_store(
         },
         None => "",
     }
-    if starts_with_ascii_ci(name_bytes, b"__host-") {
-        if !is_secure || !sc.secure || sc.domain != None {
-            return Ok(false)
-        }
-        if sc.path == None || path_view != "/" {
-            return Ok(false)
-        }
-    } else if starts_with_ascii_ci(name_bytes, b"__secure-") {
-        if !is_secure || !sc.secure {
-            return Ok(false)
+    if list.len(name_bytes) >= 7 && name_bytes[0] == b'_' && name_bytes[1] == b'_' {
+        if is_host_prefix(name_bytes) {
+            if !is_secure || !sc.secure || sc.domain != None {
+                return Ok(false)
+            }
+            if sc.path == None || path_view != "/" {
+                return Ok(false)
+            }
+        } else if is_secure_prefix(name_bytes) {
+            if !is_secure || !sc.secure {
+                return Ok(false)
+            }
         }
     }
     if sc.partitioned && (!is_secure || !sc.secure) {
@@ -1186,7 +2635,7 @@ pub fn jar_store(
     if string.byte_len(request_host) == 0 {
         return Ok(false)
     }
-    let (domain, host_only) = if sc.domain != None {
+    let host_only = if sc.domain != None {
         let dom_bytes = string.as_bytes(dom_view)
         if !valid_jar_domain(dom_bytes) {
             return Ok(false)
@@ -1198,102 +2647,89 @@ pub fn jar_store(
         if narrow && list.len(dom_bytes) != string.byte_len(request_host) {
             return Ok(false)
         }
-        (ascii_lowercase(dom_view), narrow)
+        narrow
     } else {
-        (ascii_lowercase(request_host), true)
+        true
     }
-    let path = if sc.path != None {
-        string.from(path_view)
+    let raw_dom = if sc.domain != None {
+        dom_view
     } else {
-        default_path(request_path)
+        request_host
     }
-    let mut expired = false
-    let mut expiry: Option[i64] = None
-    if let Some(ma) = sc.max_age {
-        if ma <= 0 {
-            expired = true
+    let effective_path = if sc.path != None {
+        path_view
+    } else {
+        let end = default_path_end(request_path)
+        if end == 0 {
+            "/"
         } else {
-            expiry = Some(saturating_add_i64(now_unix_secs, ma))
-        }
-    } else if let Some(exp) = sc.expires {
-        let exp_secs = std.time.unix_secs(exp)
-        if exp_secs <= now_unix_secs {
-            expired = true
-        } else {
-            expiry = Some(exp_secs)
+            string.slice(request_path, 0, end)
         }
     }
-    if !is_secure && covers_secure(j, name_view, domain, path, now_unix_secs) {
-        return Ok(false)
+    if has_ascii_upper(raw_dom) {
+        let dom_canon = ascii_lowercase(raw_dom)
+        Ok(jar_store_canon(
+            mut j,
+            sc,
+            name_view,
+            val_view,
+            dom_canon,
+            host_only,
+            effective_path,
+            is_secure,
+            now_unix_secs,
+        ))
+    } else {
+        Ok(jar_store_canon(
+            mut j,
+            sc,
+            name_view,
+            val_view,
+            raw_dom,
+            host_only,
+            effective_path,
+            is_secure,
+            now_unix_secs,
+        ))
     }
-    let existing = matching_index(j, name_view, domain, path)
-    if expired {
-        if let Some(i) = existing {
-            remove_entry(mut j, i)
-        }
-        return Ok(false)
-    }
-    let seq = match existing {
-        Some(i) => j.entries[i].creation_seq,
-        None => {
-            let s = j.next_seq
-            j.next_seq += 1
-            s
-        },
-    }
-    let index_domain = string.from(domain)
-    let entry = StoredCookie(
-        name: string.from(name_view),
-        value: string.from(val_view),
-        domain: take domain,
-        host_only: host_only,
-        path: take path,
-        secure: sc.secure,
-        http_only: sc.http_only,
-        same_site: sc.same_site,
-        partitioned: sc.partitioned,
-        expiry_unix_secs: expiry,
-        creation_seq: seq,
-    )
-    match existing {
-        Some(i) => {
-            j.entries[i] = take entry
-        },
-        None => {
-            let i = list.len(j.entries)
-            list.push(mut j.entries, take entry)
-            map.insert(mut j.by_seq, seq, i)
-            index_insert(mut j, index_domain, seq)
-        },
-    }
-    Ok(true)
 }
 
 /// Removes all cookies whose expiry timestamp is `<= now_unix_secs`.
 /// Returns the number of cookies removed.
 pub fn jar_prune(mut j: CookieJar, now_unix_secs: i64) -> u64 {
-    let before = list.len(j.entries)
-    let mut i = list.len(j.entries)
-    while i > 0 {
-        i -= 1
-        let expired = match j.entries[i].expiry_unix_secs {
-            Some(exp) => exp <= now_unix_secs,
-            None => false,
+    let before = j.count
+    let mut bi = list.len(j.buckets)
+    while bi > 0 {
+        bi -= 1
+        let mut ci = list.len(j.buckets[bi].cookies)
+        while ci > 0 {
+            ci -= 1
+            let expired = match j.buckets[bi].cookies[ci].expiry_unix_secs {
+                Some(exp) => exp <= now_unix_secs,
+                None => false,
+            }
+            if expired {
+                if j.buckets[bi].cookies[ci].secure {
+                    j.secure_count -= 1
+                }
+                j.count -= 1
+                let _ = list.remove(mut j.buckets[bi].cookies, ci)
+            }
         }
-        if expired {
-            remove_entry(mut j, i)
+        if list.len(j.buckets[bi].cookies) == 0 {
+            remove_empty_bucket(mut j, bi)
         }
     }
-    before - list.len(j.entries)
+    before - j.count
 }
 
-type CookieMatch {
+type MatchSort {
     path_len: u64,
     creation_seq: u64,
-    index: u64,
+    slot: u64,
 }
 
-fn match_order(a: CookieMatch, b: CookieMatch) -> Order noalloc {
+fn match_order(a: MatchSort, b: MatchSort) -> Order noalloc {
     if a.path_len == b.path_len {
         order.compare(a.creation_seq, b.creation_seq)
     } else {
@@ -1301,67 +2737,61 @@ fn match_order(a: CookieMatch, b: CookieMatch) -> Order noalloc {
     }
 }
 
-fn has_ascii_upper(s: String) -> bool noalloc {
-    let b = string.as_bytes(s)
-    for i in 0u64 .. list.len(b) {
-        if b[i] >= b'A' && b[i] <= b'Z' {
-            return true
-        }
-    }
-    false
-}
-
-fn domain_matches_canon(h: Bytes, d: Bytes, host_is_ip: bool) -> bool noalloc {
-    let hlen = list.len(h)
-    let dlen = list.len(d)
-    if hlen == 0 || dlen == 0 || dlen > hlen {
-        return false
-    }
-    if hlen == dlen {
-        return h == d
-    }
-    if host_is_ip {
-        return false
-    }
-    let offset = hlen - dlen
-    h[offset - 1] == b'.' && list.slice(h, offset, hlen) == d
-}
-
-fn jar_match_indices_host(
+fn jar_matches_host(
     j: CookieJar,
     canon_host: String,
     request_path: String,
     is_secure: bool,
     now_unix_secs: i64,
-) -> List[CookieMatch] {
-    let empty_req_path = string.byte_len(request_path) == 0
+) -> JarMatches {
     let host_bytes = string.as_bytes(canon_host)
+    let host_len = list.len(host_bytes)
     let host_is_ip = is_ip_host(host_bytes)
-    let mut matches: List[CookieMatch] = list.new()
-    let mut reserved = false
-    let host_len = string.byte_len(canon_host)
-    let mut starts: List[u64] = list.new()
-    list.push(mut starts, 0)
-    if !host_is_ip {
-        let mut at = 0u64
-        while at < host_len {
-            let Some(dot) = list.find_byte(host_bytes, at, host_len, b'.') else {
-                break
-            }
-            list.push(mut starts, dot + 1)
-            at = dot + 1
-        }
-    }
-    for start in starts {
+    let mut hit_buckets: Inline[u64, 16] = [0; 16]
+    let mut hit_exact: Inline[bool, 16] = [false; 16]
+    let mut hit_count: u64 = 0
+    let mut extra_buckets: List[(u64, bool)] = list.new()
+    let mut start: u64 = 0
+    while start <= host_len {
         let candidate_domain = string.slice(canon_host, start, host_len)
-        let Some(bucket) = map.get(j.by_domain, candidate_domain) else {
-            continue
+        if let Some(bi) = map.get(j.domain_index, candidate_domain) {
+            let exact = start == 0
+            if hit_count < 16 {
+                hit_buckets[hit_count] = bi
+                hit_exact[hit_count] = exact
+                hit_count += 1
+            } else {
+                list.push(mut extra_buckets, (bi, exact))
+            }
         }
-        for seq in bucket {
-            let Some(i) = map.get(j.by_seq, seq) else {
+        if host_is_ip || start >= host_len {
+            break
+        }
+        let Some(dot) = list.find_byte(host_bytes, start, host_len, b'.') else {
+            break
+        }
+        start = dot + 1
+    }
+    if hit_count == 0 {
+        return JarMatches(slots: list.new())
+    }
+    let req_path_bytes = string.as_bytes(request_path)
+    let empty_req_path = list.len(req_path_bytes) == 0
+    if hit_count == 1 {
+        let bi = hit_buckets[0]
+        let exact = hit_exact[0]
+        let cookies = view j.buckets[bi].cookies
+        let n = list.len(cookies)
+        let mut slots: List[u64] = list.with_capacity(n)
+        let hi = bi << 32
+        for ci in 0u64 .. n {
+            let c = view cookies[ci]
+            if !exact && c.host_only {
                 continue
             }
-            let c = view j.entries[i]
+            if c.secure && !is_secure {
+                continue
+            }
             let expired = match c.expiry_unix_secs {
                 Some(exp) => exp <= now_unix_secs,
                 None => false,
@@ -1369,73 +2799,147 @@ fn jar_match_indices_host(
             if expired {
                 continue
             }
-            if c.secure && !is_secure {
-                continue
-            }
-            let dom_ok = if c.host_only {
-                canon_host == c.domain
-            } else {
-                c.domain == candidate_domain
-            }
-            if !dom_ok {
-                continue
-            }
-            let path = view c.path
+            let raw = string.as_bytes(c.buf)
+            let cp = list.slice(raw, c.val_end, c.val_end + c.path_len)
             let path_ok = if empty_req_path {
-                path == "/"
+                c.path_len == 1 && cp[0] == b'/'
             } else {
-                path_matches(request_path, path)
+                path_matches_bytes(req_path_bytes, cp)
             }
             if !path_ok {
                 continue
             }
-            if !reserved {
-                list.reserve(mut matches, order.min(list.len(j.entries), 64))
-                reserved = true
+            list.push(mut slots, hi | ci)
+        }
+        return JarMatches(slots: take slots)
+    }
+    let mut items: List[MatchSort] = list.new()
+    for hi_idx in 0u64 .. hit_count {
+        let bi = hit_buckets[hi_idx]
+        let exact = hit_exact[hi_idx]
+        let cookies = view j.buckets[bi].cookies
+        let hi = bi << 32
+        for ci in 0u64 .. list.len(cookies) {
+            let c = view cookies[ci]
+            if !exact && c.host_only {
+                continue
+            }
+            if c.secure && !is_secure {
+                continue
+            }
+            let expired = match c.expiry_unix_secs {
+                Some(exp) => exp <= now_unix_secs,
+                None => false,
+            }
+            if expired {
+                continue
+            }
+            let raw = string.as_bytes(c.buf)
+            let cp = list.slice(raw, c.val_end, c.val_end + c.path_len)
+            let path_ok = if empty_req_path {
+                c.path_len == 1 && cp[0] == b'/'
+            } else {
+                path_matches_bytes(req_path_bytes, cp)
+            }
+            if !path_ok {
+                continue
             }
             list.push(
-                mut matches,
-                CookieMatch(
-                    path_len: string.byte_len(path),
-                    creation_seq: c.creation_seq,
-                    index: i,
-                ),
+                mut items,
+                MatchSort(path_len: c.path_len, creation_seq: c.creation_seq, slot: hi | ci),
             )
         }
     }
-    let n = list.len(matches)
-    if n > 64 {
-        list.sort(mut matches, match_order)
-    } else if n > 1 {
-        for i in 1u64 .. n {
-            let key = matches[i]
-            let mut pos = i
-            while pos > 0 && match_order(key, matches[pos - 1]) == Less {
-                matches[pos] = matches[pos - 1]
-                pos -= 1
+    for (bi, exact) in extra_buckets {
+        let cookies = view j.buckets[bi].cookies
+        let hi = bi << 32
+        for ci in 0u64 .. list.len(cookies) {
+            let c = view cookies[ci]
+            if !exact && c.host_only {
+                continue
             }
-            matches[pos] = key
+            if c.secure && !is_secure {
+                continue
+            }
+            let expired = match c.expiry_unix_secs {
+                Some(exp) => exp <= now_unix_secs,
+                None => false,
+            }
+            if expired {
+                continue
+            }
+            let raw = string.as_bytes(c.buf)
+            let cp = list.slice(raw, c.val_end, c.val_end + c.path_len)
+            let path_ok = if empty_req_path {
+                c.path_len == 1 && cp[0] == b'/'
+            } else {
+                path_matches_bytes(req_path_bytes, cp)
+            }
+            if !path_ok {
+                continue
+            }
+            list.push(
+                mut items,
+                MatchSort(path_len: c.path_len, creation_seq: c.creation_seq, slot: hi | ci),
+            )
         }
     }
-    take matches
+    let n = list.len(items)
+    if n > 64 {
+        list.sort(mut items, match_order)
+    } else if n > 1 {
+        for i in 1u64 .. n {
+            let key = items[i]
+            let mut pos = i
+            while pos > 0 && match_order(key, items[pos - 1]) == Less {
+                items[pos] = items[pos - 1]
+                pos -= 1
+            }
+            items[pos] = key
+        }
+    }
+    let mut slots: List[u64] = list.with_capacity(n)
+    for m in items {
+        list.push(mut slots, m.slot)
+    }
+    JarMatches(slots: take slots)
 }
 
-fn jar_match_indices(
+/// Finds all cookies matching the given request context and timestamp, ordered
+/// per RFC 6265 §5.4 (longer paths first, then earlier creation order), without
+/// cloning cookie names or values.
+pub fn jar_matches(
     j: CookieJar,
     request_host: String,
     request_path: String,
     is_secure: bool,
     now_unix_secs: i64,
-) -> List[CookieMatch] {
-    if list.len(j.entries) == 0 {
-        return list.new()
+) -> JarMatches {
+    if j.count == 0 {
+        return JarMatches(slots: list.new())
     }
     if has_ascii_upper(request_host) {
         let canon_host = ascii_lowercase(request_host)
-        jar_match_indices_host(j, canon_host, request_path, is_secure, now_unix_secs)
+        jar_matches_host(j, canon_host, request_path, is_secure, now_unix_secs)
     } else {
-        jar_match_indices_host(j, request_host, request_path, is_secure, now_unix_secs)
+        jar_matches_host(j, request_host, request_path, is_secure, now_unix_secs)
     }
+}
+
+/// Number of matched cookies in `m`.
+pub fn jar_matches_len(m: JarMatches) -> u64 noalloc {
+    list.len(m.slots)
+}
+
+/// Borrowed `(name, value)` pair at index `i` of `m` against `j`.
+pub fn jar_match_pair(
+    j: CookieJar,
+    m: JarMatches,
+    i: u64,
+) -> (View[String], View[String]) in j noalloc {
+    let slot = m.slots[i]
+    let c = view j.buckets[slot >> 32].cookies[slot & 0xffffffff]
+    (string.slice(c.buf, 0, c.name_end), string.slice(c.buf, c.name_end, c.val_end))
 }
 
 /// Returns all `(name, value)` pairs matching the given request context and
@@ -1448,15 +2952,21 @@ pub fn jar_match(
     is_secure: bool,
     now_unix_secs: i64,
 ) -> List[(String, String)] {
-    let matches = jar_match_indices(j, request_host, request_path, is_secure, now_unix_secs)
-    let n = list.len(matches)
+    let matches = jar_matches(j, request_host, request_path, is_secure, now_unix_secs)
+    let n = list.len(matches.slots)
     if n == 0 {
         return list.new()
     }
     let mut out: List[(String, String)] = list.with_capacity(n)
-    for m in matches {
-        let c = view j.entries[m.index]
-        list.push(mut out, (string.from(c.name), string.from(c.value)))
+    for slot in matches.slots {
+        let c = view j.buckets[slot >> 32].cookies[slot & 0xffffffff]
+        list.push(
+            mut out,
+            (
+                string.from(string.slice(c.buf, 0, c.name_end)),
+                string.from(string.slice(c.buf, c.name_end, c.val_end)),
+            ),
+        )
     }
     take out
 }
@@ -1470,25 +2980,26 @@ pub fn jar_cookie_header(
     is_secure: bool,
     now_unix_secs: i64,
 ) -> String {
-    let matches = jar_match_indices(j, request_host, request_path, is_secure, now_unix_secs)
-    let n = list.len(matches)
+    let matches = jar_matches(j, request_host, request_path, is_secure, now_unix_secs)
+    let n = list.len(matches.slots)
     if n == 0 {
         return string.new()
     }
     let mut size = n * 2 - 2
-    for m in matches {
-        let c = view j.entries[m.index]
-        size += string.byte_len(c.name) + 1 + string.byte_len(c.value)
+    for slot in matches.slots {
+        let c = view j.buckets[slot >> 32].cookies[slot & 0xffffffff]
+        size += c.val_end + 1
     }
     let mut out = string.with_capacity(size)
     for i in 0u64 .. n {
         if i > 0 {
             string.push(mut out, "; ")
         }
-        let c = view j.entries[matches[i].index]
-        string.push(mut out, c.name)
+        let slot = matches.slots[i]
+        let c = view j.buckets[slot >> 32].cookies[slot & 0xffffffff]
+        string.push(mut out, string.slice(c.buf, 0, c.name_end))
         string.push_char(mut out, '=')
-        string.push(mut out, c.value)
+        string.push(mut out, string.slice(c.buf, c.name_end, c.val_end))
     }
     take out
 }

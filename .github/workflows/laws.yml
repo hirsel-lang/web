@@ -69,9 +69,12 @@ jobs:
         hirsel.ai/web@1/cookie_laws/cookie_max_age_saturation_and_jar_policy_invariants
         hirsel.ai/web@1/cookie_laws/cookie_prefix_separation_and_malformed_precedence
         hirsel.ai/web@1/cookie_laws/jar_deletion_preserves_order_and_other_paths
+        hirsel.ai/web@1/cookie_laws/jar_matches_rfc_list_model_across_random_sequences
         hirsel.ai/web@1/cookie_laws/jar_store_utf8_validation_precedes_storage_policy
         hirsel.ai/web@1/cookie_laws/large_jar_orders_paths_then_creation_time
+        hirsel.ai/web@1/cookie_laws/owned_cookie_api_and_batch_writer_rollback
         hirsel.ai/web@1/cookie_laws/owned_cookie_matches_byte_writer_across_attributes
+        hirsel.ai/web@1/cookie_laws/simd_boundaries_and_imf_date_fast_path
         hirsel.ai/web@1/cors_laws/cors_preflight_echoes_trimmed_names_and_preserves_error_offsets
         hirsel.ai/web@1/sse_laws/sse_encoder_exact_fit_rollback_and_head_defaults
         hirsel.ai/web@1/sse_laws/sse_streaming_chunk_equivalence_and_std_parity
