@@ -1846,7 +1846,13 @@ pub fn write_cookie_pairs(
             check_no_ctl(value)?
             return Error(Invalid(0))
         }
-        needed += nlen + vlen + if i == 0 && !orig_started { 1 } else { 3 }
+        needed += nlen
+            + vlen
+            + if i == 0 && !orig_started {
+                1
+            } else {
+                3
+            }
     }
     list.reserve(mut out, needed)
     for i in 0u64 .. count {
