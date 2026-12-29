@@ -2041,6 +2041,33 @@ pub fn write_set_cookie(
     same_site: Option[SameSite],
     partitioned: bool,
 ) -> Result[(), Error] {
+    if domain == None
+        && path == None
+        && expires == None
+        && max_age == None
+        && !secure
+        && !http_only
+        && same_site == None
+        && !partitioned {
+        let nlen = list.len(name)
+        let vlen = list.len(value)
+        if !valid_name_slice(name, 0, nlen) || !valid_value_slice(value, 0, vlen) {
+            check_no_ctl(name)?
+            check_no_ctl(value)?
+            return Error(Invalid(0))
+        }
+        if nlen >= 7 && name[0] == b'_' && name[1] == b'_' {
+            validate_prefixes_flags(name, false, false, false, false)?
+        }
+        let need = nlen + 1 + vlen
+        if list.capacity(out) - list.len(out) < need {
+            list.reserve(mut out, need)
+        }
+        list.append(mut out, name)
+        let _ = list.push(mut out, b'=')
+        list.append(mut out, value)
+        return Ok(())
+    }
     let empty = string.as_bytes("")
     match (domain, path) {
         (
