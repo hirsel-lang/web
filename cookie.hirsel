@@ -881,309 +881,6 @@ fn trim_attr_val(data: Bytes, vlo_in: u64, semi: u64, all_printable: bool) -> (u
     (vlo, vhi)
 }
 
-fn parse_set_cookie_attr(
-    data: Bytes,
-    an_start: u64,
-    semi: u64,
-    all_printable: bool,
-    mut result: SetCookie,
-) noalloc {
-    let seg_len = semi - an_start
-    if seg_len >= 4 {
-        let c0 = data[an_start] | 32
-        if c0 == b'p' {
-            if seg_len > 4
-                && data[an_start + 4] == b'='
-                && (data[an_start + 1] | 32) == b'a'
-                && (data[an_start + 2] | 32) == b't'
-                && (data[an_start + 3] | 32) == b'h' {
-                let (vlo, vhi) = trim_attr_val(data, an_start + 5, semi, all_printable)
-                let ok_path = if all_printable {
-                    vhi > vlo && data[vlo] == b'/'
-                } else {
-                    valid_path_slice(data, vlo, vhi)
-                }
-                result.path = if ok_path {
-                    Some(mk_span(vlo, vhi))
-                } else {
-                    None
-                }
-                return
-            }
-            if seg_len == 11
-                && (data[an_start + 1] | 32) == b'a'
-                && (data[an_start + 2] | 32) == b'r'
-                && (data[an_start + 3] | 32) == b't'
-                && (data[an_start + 4] | 32) == b'i'
-                && (data[an_start + 5] | 32) == b't'
-                && (data[an_start + 6] | 32) == b'i'
-                && (data[an_start + 7] | 32) == b'o'
-                && (data[an_start + 8] | 32) == b'n'
-                && (data[an_start + 9] | 32) == b'e'
-                && (data[an_start + 10] | 32) == b'd' {
-                result.partitioned = true
-                return
-            }
-        } else if c0 == b'd' {
-            if seg_len > 6
-                && data[an_start + 6] == b'='
-                && (data[an_start + 1] | 32) == b'o'
-                && (data[an_start + 2] | 32) == b'm'
-                && (data[an_start + 3] | 32) == b'a'
-                && (data[an_start + 4] | 32) == b'i'
-                && (data[an_start + 5] | 32) == b'n' {
-                let (vlo, vhi) = trim_attr_val(data, an_start + 7, semi, all_printable)
-                if vhi > vlo {
-                    let start = if data[vlo] == b'.' {
-                        vlo + 1
-                    } else {
-                        vlo
-                    }
-                    if start < vhi {
-                        result.domain = Some(mk_span(start, vhi))
-                    }
-                }
-                return
-            }
-        } else if c0 == b'h'
-            && seg_len == 8
-            && (data[an_start + 1] | 32) == b't'
-            && (data[an_start + 2] | 32) == b't'
-            && (data[an_start + 3] | 32) == b'p'
-            && (data[an_start + 4] | 32) == b'o'
-            && (data[an_start + 5] | 32) == b'n'
-            && (data[an_start + 6] | 32) == b'l'
-            && (data[an_start + 7] | 32) == b'y' {
-            result.http_only = true
-            return
-        } else if c0 == b's' {
-            if seg_len == 6
-                && (data[an_start + 1] | 32) == b'e'
-                && (data[an_start + 2] | 32) == b'c'
-                && (data[an_start + 3] | 32) == b'u'
-                && (data[an_start + 4] | 32) == b'r'
-                && (data[an_start + 5] | 32) == b'e' {
-                result.secure = true
-                return
-            }
-            if seg_len > 8
-                && data[an_start + 8] == b'='
-                && (data[an_start + 1] | 32) == b'a'
-                && (data[an_start + 2] | 32) == b'm'
-                && (data[an_start + 3] | 32) == b'e'
-                && (data[an_start + 4] | 32) == b's'
-                && (data[an_start + 5] | 32) == b'i'
-                && (data[an_start + 6] | 32) == b't'
-                && (data[an_start + 7] | 32) == b'e' {
-                let (vlo, vhi) = trim_attr_val(data, an_start + 9, semi, all_printable)
-                match vhi - vlo {
-                    3 => if (data[vlo] | 32) == b'l'
-                        && (data[vlo + 1] | 32) == b'a'
-                        && (data[vlo + 2] | 32) == b'x' {
-                        result.same_site = Some(Lax)
-                    },
-                    4 => if (data[vlo] | 32) == b'n'
-                        && (data[vlo + 1] | 32) == b'o'
-                        && (data[vlo + 2] | 32) == b'n'
-                        && (data[vlo + 3] | 32) == b'e' {
-                        result.same_site = Some(SameSiteNone)
-                    },
-                    6 => if (data[vlo] | 32) == b's'
-                        && (data[vlo + 1] | 32) == b't'
-                        && (data[vlo + 2] | 32) == b'r'
-                        && (data[vlo + 3] | 32) == b'i'
-                        && (data[vlo + 4] | 32) == b'c'
-                        && (data[vlo + 5] | 32) == b't' {
-                        result.same_site = Some(Strict)
-                    },
-                    _ => {},
-                }
-                return
-            }
-        } else if c0 == b'm'
-            && seg_len > 7
-            && data[an_start + 7] == b'='
-            && (data[an_start + 1] | 32) == b'a'
-            && (data[an_start + 2] | 32) == b'x'
-            && data[an_start + 3] == b'-'
-            && (data[an_start + 4] | 32) == b'a'
-            && (data[an_start + 5] | 32) == b'g'
-            && (data[an_start + 6] | 32) == b'e' {
-            let (vlo, vhi) = trim_attr_val(data, an_start + 8, semi, all_printable)
-            if let Some(seconds) = parse_max_age_saturating(data, mk_span(vlo, vhi)) {
-                result.max_age = Some(seconds)
-            }
-            return
-        } else if c0 == b'e'
-            && seg_len > 7
-            && data[an_start + 7] == b'='
-            && (data[an_start + 1] | 32) == b'x'
-            && (data[an_start + 2] | 32) == b'p'
-            && (data[an_start + 3] | 32) == b'i'
-            && (data[an_start + 4] | 32) == b'r'
-            && (data[an_start + 5] | 32) == b'e'
-            && (data[an_start + 6] | 32) == b's' {
-            let (vlo, vhi) = trim_attr_val(data, an_start + 8, semi, all_printable)
-            if let Some(stamp) = cookie_date(data, mk_span(vlo, vhi)) {
-                result.expires = Some(stamp)
-            }
-            return
-        }
-    }
-    let (an_end, aval_start, aval_end) = match list.find_byte(data, an_start, semi, b'=') {
-        Some(eq) => {
-            let aend = if eq > an_start
-                && (data[eq - 1] == b' ' || (!all_printable && data[eq - 1] == 9)) {
-                trim_ows_end(data, an_start, eq)
-            } else {
-                eq
-            }
-            let (vlo, vhi) = trim_attr_val(data, eq + 1, semi, all_printable)
-            (aend, vlo, vhi)
-        },
-        None => {
-            let aend = if semi > an_start
-                && (data[semi - 1] == b' ' || (!all_printable && data[semi - 1] == 9)) {
-                trim_ows_end(data, an_start, semi)
-            } else {
-                semi
-            }
-            (aend, aend, aend)
-        },
-    }
-    let alen = an_end - an_start
-    match alen {
-        4 => if (data[an_start] | 32) == b'p'
-            && (data[an_start + 1] | 32) == b'a'
-            && (data[an_start + 2] | 32) == b't'
-            && (data[an_start + 3] | 32) == b'h' {
-            let ok_path = if all_printable {
-                aval_end > aval_start && data[aval_start] == b'/'
-            } else {
-                valid_path_slice(data, aval_start, aval_end)
-            }
-            result.path = if ok_path {
-                Some(mk_span(aval_start, aval_end))
-            } else {
-                None
-            }
-        },
-        6 => {
-            let c0 = data[an_start] | 32
-            if c0 == b'd' {
-                if (data[an_start + 1] | 32) == b'o'
-                    && (data[an_start + 2] | 32) == b'm'
-                    && (data[an_start + 3] | 32) == b'a'
-                    && (data[an_start + 4] | 32) == b'i'
-                    && (data[an_start + 5] | 32) == b'n' {
-                    if aval_end > aval_start {
-                        let start = if data[aval_start] == b'.' {
-                            aval_start + 1
-                        } else {
-                            aval_start
-                        }
-                        if start < aval_end {
-                            result.domain = Some(mk_span(start, aval_end))
-                        }
-                    }
-                }
-            } else if c0 == b's'
-                && (data[an_start + 1] | 32) == b'e'
-                && (data[an_start + 2] | 32) == b'c'
-                && (data[an_start + 3] | 32) == b'u'
-                && (data[an_start + 4] | 32) == b'r'
-                && (data[an_start + 5] | 32) == b'e' {
-                result.secure = true
-            }
-        },
-        7 => {
-            let c0 = data[an_start] | 32
-            if c0 == b'e' {
-                if (data[an_start + 1] | 32) == b'x'
-                    && (data[an_start + 2] | 32) == b'p'
-                    && (data[an_start + 3] | 32) == b'i'
-                    && (data[an_start + 4] | 32) == b'r'
-                    && (data[an_start + 5] | 32) == b'e'
-                    && (data[an_start + 6] | 32) == b's' {
-                    if let Some(stamp) = cookie_date(data, mk_span(aval_start, aval_end)) {
-                        result.expires = Some(stamp)
-                    }
-                }
-            } else if c0 == b'm'
-                && (data[an_start + 1] | 32) == b'a'
-                && (data[an_start + 2] | 32) == b'x'
-                && data[an_start + 3] == b'-'
-                && (data[an_start + 4] | 32) == b'a'
-                && (data[an_start + 5] | 32) == b'g'
-                && (data[an_start + 6] | 32) == b'e' {
-                if let Some(
-                    seconds,
-                ) = parse_max_age_saturating(data, mk_span(aval_start, aval_end)) {
-                    result.max_age = Some(seconds)
-                }
-            }
-        },
-        8 => {
-            let c0 = data[an_start] | 32
-            if c0 == b'h' {
-                if (data[an_start + 1] | 32) == b't'
-                    && (data[an_start + 2] | 32) == b't'
-                    && (data[an_start + 3] | 32) == b'p'
-                    && (data[an_start + 4] | 32) == b'o'
-                    && (data[an_start + 5] | 32) == b'n'
-                    && (data[an_start + 6] | 32) == b'l'
-                    && (data[an_start + 7] | 32) == b'y' {
-                    result.http_only = true
-                }
-            } else if c0 == b's'
-                && (data[an_start + 1] | 32) == b'a'
-                && (data[an_start + 2] | 32) == b'm'
-                && (data[an_start + 3] | 32) == b'e'
-                && (data[an_start + 4] | 32) == b's'
-                && (data[an_start + 5] | 32) == b'i'
-                && (data[an_start + 6] | 32) == b't'
-                && (data[an_start + 7] | 32) == b'e' {
-                match aval_end - aval_start {
-                    3 => if (data[aval_start] | 32) == b'l'
-                        && (data[aval_start + 1] | 32) == b'a'
-                        && (data[aval_start + 2] | 32) == b'x' {
-                        result.same_site = Some(Lax)
-                    },
-                    4 => if (data[aval_start] | 32) == b'n'
-                        && (data[aval_start + 1] | 32) == b'o'
-                        && (data[aval_start + 2] | 32) == b'n'
-                        && (data[aval_start + 3] | 32) == b'e' {
-                        result.same_site = Some(SameSiteNone)
-                    },
-                    6 => if (data[aval_start] | 32) == b's'
-                        && (data[aval_start + 1] | 32) == b't'
-                        && (data[aval_start + 2] | 32) == b'r'
-                        && (data[aval_start + 3] | 32) == b'i'
-                        && (data[aval_start + 4] | 32) == b'c'
-                        && (data[aval_start + 5] | 32) == b't' {
-                        result.same_site = Some(Strict)
-                    },
-                    _ => {},
-                }
-            }
-        },
-        11 => if (data[an_start] | 32) == b'p'
-            && (data[an_start + 1] | 32) == b'a'
-            && (data[an_start + 2] | 32) == b'r'
-            && (data[an_start + 3] | 32) == b't'
-            && (data[an_start + 4] | 32) == b'i'
-            && (data[an_start + 5] | 32) == b't'
-            && (data[an_start + 6] | 32) == b'i'
-            && (data[an_start + 7] | 32) == b'o'
-            && (data[an_start + 8] | 32) == b'n'
-            && (data[an_start + 9] | 32) == b'e'
-            && (data[an_start + 10] | 32) == b'd' {
-            result.partitioned = true
-        },
-        _ => {},
-    }
-}
-
 fn parse_set_cookie_attrs(
     data: Bytes,
     start_at: u64,
@@ -1205,7 +902,304 @@ fn parse_set_cookie_attrs(
                 an_start = skip_ows(data, an_start, semi)
             }
         }
-        parse_set_cookie_attr(data, an_start, semi, all_printable, mut result)
+        let mut fast_done = false
+
+        let seg_len = semi - an_start
+        if seg_len >= 4 {
+            let c0 = data[an_start] | 32
+            if c0 == b'p' {
+                if seg_len > 4
+                    && data[an_start + 4] == b'='
+                    && (data[an_start + 1] | 32) == b'a'
+                    && (data[an_start + 2] | 32) == b't'
+                    && (data[an_start + 3] | 32) == b'h' {
+                    let (vlo, vhi) = trim_attr_val(data, an_start + 5, semi, all_printable)
+                    let ok_path = if all_printable {
+                        vhi > vlo && data[vlo] == b'/'
+                    } else {
+                        valid_path_slice(data, vlo, vhi)
+                    }
+                    result.path = if ok_path {
+                        Some(mk_span(vlo, vhi))
+                    } else {
+                        None
+                    }
+                    fast_done = true
+                }
+                if seg_len == 11
+                    && (data[an_start + 1] | 32) == b'a'
+                    && (data[an_start + 2] | 32) == b'r'
+                    && (data[an_start + 3] | 32) == b't'
+                    && (data[an_start + 4] | 32) == b'i'
+                    && (data[an_start + 5] | 32) == b't'
+                    && (data[an_start + 6] | 32) == b'i'
+                    && (data[an_start + 7] | 32) == b'o'
+                    && (data[an_start + 8] | 32) == b'n'
+                    && (data[an_start + 9] | 32) == b'e'
+                    && (data[an_start + 10] | 32) == b'd' {
+                    result.partitioned = true
+                    fast_done = true
+                }
+            } else if c0 == b'd' {
+                if seg_len > 6
+                    && data[an_start + 6] == b'='
+                    && (data[an_start + 1] | 32) == b'o'
+                    && (data[an_start + 2] | 32) == b'm'
+                    && (data[an_start + 3] | 32) == b'a'
+                    && (data[an_start + 4] | 32) == b'i'
+                    && (data[an_start + 5] | 32) == b'n' {
+                    let (vlo, vhi) = trim_attr_val(data, an_start + 7, semi, all_printable)
+                    if vhi > vlo {
+                        let start = if data[vlo] == b'.' {
+                            vlo + 1
+                        } else {
+                            vlo
+                        }
+                        if start < vhi {
+                            result.domain = Some(mk_span(start, vhi))
+                        }
+                    }
+                    fast_done = true
+                }
+            } else if c0 == b'h'
+                && seg_len == 8
+                && (data[an_start + 1] | 32) == b't'
+                && (data[an_start + 2] | 32) == b't'
+                && (data[an_start + 3] | 32) == b'p'
+                && (data[an_start + 4] | 32) == b'o'
+                && (data[an_start + 5] | 32) == b'n'
+                && (data[an_start + 6] | 32) == b'l'
+                && (data[an_start + 7] | 32) == b'y' {
+                result.http_only = true
+                fast_done = true
+            } else if c0 == b's' {
+                if seg_len == 6
+                    && (data[an_start + 1] | 32) == b'e'
+                    && (data[an_start + 2] | 32) == b'c'
+                    && (data[an_start + 3] | 32) == b'u'
+                    && (data[an_start + 4] | 32) == b'r'
+                    && (data[an_start + 5] | 32) == b'e' {
+                    result.secure = true
+                    fast_done = true
+                }
+                if seg_len > 8
+                    && data[an_start + 8] == b'='
+                    && (data[an_start + 1] | 32) == b'a'
+                    && (data[an_start + 2] | 32) == b'm'
+                    && (data[an_start + 3] | 32) == b'e'
+                    && (data[an_start + 4] | 32) == b's'
+                    && (data[an_start + 5] | 32) == b'i'
+                    && (data[an_start + 6] | 32) == b't'
+                    && (data[an_start + 7] | 32) == b'e' {
+                    let (vlo, vhi) = trim_attr_val(data, an_start + 9, semi, all_printable)
+                    match vhi - vlo {
+                        3 => if (data[vlo] | 32) == b'l'
+                            && (data[vlo + 1] | 32) == b'a'
+                            && (data[vlo + 2] | 32) == b'x' {
+                            result.same_site = Some(Lax)
+                        },
+                        4 => if (data[vlo] | 32) == b'n'
+                            && (data[vlo + 1] | 32) == b'o'
+                            && (data[vlo + 2] | 32) == b'n'
+                            && (data[vlo + 3] | 32) == b'e' {
+                            result.same_site = Some(SameSiteNone)
+                        },
+                        6 => if (data[vlo] | 32) == b's'
+                            && (data[vlo + 1] | 32) == b't'
+                            && (data[vlo + 2] | 32) == b'r'
+                            && (data[vlo + 3] | 32) == b'i'
+                            && (data[vlo + 4] | 32) == b'c'
+                            && (data[vlo + 5] | 32) == b't' {
+                            result.same_site = Some(Strict)
+                        },
+                        _ => {},
+                    }
+                    fast_done = true
+                }
+            } else if c0 == b'm'
+                && seg_len > 7
+                && data[an_start + 7] == b'='
+                && (data[an_start + 1] | 32) == b'a'
+                && (data[an_start + 2] | 32) == b'x'
+                && data[an_start + 3] == b'-'
+                && (data[an_start + 4] | 32) == b'a'
+                && (data[an_start + 5] | 32) == b'g'
+                && (data[an_start + 6] | 32) == b'e' {
+                let (vlo, vhi) = trim_attr_val(data, an_start + 8, semi, all_printable)
+                if let Some(seconds) = parse_max_age_saturating(data, mk_span(vlo, vhi)) {
+                    result.max_age = Some(seconds)
+                }
+                fast_done = true
+            } else if c0 == b'e'
+                && seg_len > 7
+                && data[an_start + 7] == b'='
+                && (data[an_start + 1] | 32) == b'x'
+                && (data[an_start + 2] | 32) == b'p'
+                && (data[an_start + 3] | 32) == b'i'
+                && (data[an_start + 4] | 32) == b'r'
+                && (data[an_start + 5] | 32) == b'e'
+                && (data[an_start + 6] | 32) == b's' {
+                let (vlo, vhi) = trim_attr_val(data, an_start + 8, semi, all_printable)
+                if let Some(stamp) = cookie_date(data, mk_span(vlo, vhi)) {
+                    result.expires = Some(stamp)
+                }
+                fast_done = true
+            }
+        }
+        if !fast_done {
+            let (an_end, aval_start, aval_end) = match list.find_byte(data, an_start, semi, b'=') {
+                Some(eq) => {
+                    let aend = if eq > an_start
+                        && (data[eq - 1] == b' ' || (!all_printable && data[eq - 1] == 9)) {
+                        trim_ows_end(data, an_start, eq)
+                    } else {
+                        eq
+                    }
+                    let (vlo, vhi) = trim_attr_val(data, eq + 1, semi, all_printable)
+                    (aend, vlo, vhi)
+                },
+                None => {
+                    let aend = if semi > an_start
+                        && (data[semi - 1] == b' ' || (!all_printable && data[semi - 1] == 9)) {
+                        trim_ows_end(data, an_start, semi)
+                    } else {
+                        semi
+                    }
+                    (aend, aend, aend)
+                },
+            }
+            let alen = an_end - an_start
+            match alen {
+                4 => if (data[an_start] | 32) == b'p'
+                    && (data[an_start + 1] | 32) == b'a'
+                    && (data[an_start + 2] | 32) == b't'
+                    && (data[an_start + 3] | 32) == b'h' {
+                    let ok_path = if all_printable {
+                        aval_end > aval_start && data[aval_start] == b'/'
+                    } else {
+                        valid_path_slice(data, aval_start, aval_end)
+                    }
+                    result.path = if ok_path {
+                        Some(mk_span(aval_start, aval_end))
+                    } else {
+                        None
+                    }
+                },
+                6 => {
+                    let c0 = data[an_start] | 32
+                    if c0 == b'd' {
+                        if (data[an_start + 1] | 32) == b'o'
+                            && (data[an_start + 2] | 32) == b'm'
+                            && (data[an_start + 3] | 32) == b'a'
+                            && (data[an_start + 4] | 32) == b'i'
+                            && (data[an_start + 5] | 32) == b'n' {
+                            if aval_end > aval_start {
+                                let start = if data[aval_start] == b'.' {
+                                    aval_start + 1
+                                } else {
+                                    aval_start
+                                }
+                                if start < aval_end {
+                                    result.domain = Some(mk_span(start, aval_end))
+                                }
+                            }
+                        }
+                    } else if c0 == b's'
+                        && (data[an_start + 1] | 32) == b'e'
+                        && (data[an_start + 2] | 32) == b'c'
+                        && (data[an_start + 3] | 32) == b'u'
+                        && (data[an_start + 4] | 32) == b'r'
+                        && (data[an_start + 5] | 32) == b'e' {
+                        result.secure = true
+                    }
+                },
+                7 => {
+                    let c0 = data[an_start] | 32
+                    if c0 == b'e' {
+                        if (data[an_start + 1] | 32) == b'x'
+                            && (data[an_start + 2] | 32) == b'p'
+                            && (data[an_start + 3] | 32) == b'i'
+                            && (data[an_start + 4] | 32) == b'r'
+                            && (data[an_start + 5] | 32) == b'e'
+                            && (data[an_start + 6] | 32) == b's' {
+                            if let Some(stamp) = cookie_date(data, mk_span(aval_start, aval_end)) {
+                                result.expires = Some(stamp)
+                            }
+                        }
+                    } else if c0 == b'm'
+                        && (data[an_start + 1] | 32) == b'a'
+                        && (data[an_start + 2] | 32) == b'x'
+                        && data[an_start + 3] == b'-'
+                        && (data[an_start + 4] | 32) == b'a'
+                        && (data[an_start + 5] | 32) == b'g'
+                        && (data[an_start + 6] | 32) == b'e' {
+                        if let Some(
+                            seconds,
+                        ) = parse_max_age_saturating(data, mk_span(aval_start, aval_end)) {
+                            result.max_age = Some(seconds)
+                        }
+                    }
+                },
+                8 => {
+                    let c0 = data[an_start] | 32
+                    if c0 == b'h' {
+                        if (data[an_start + 1] | 32) == b't'
+                            && (data[an_start + 2] | 32) == b't'
+                            && (data[an_start + 3] | 32) == b'p'
+                            && (data[an_start + 4] | 32) == b'o'
+                            && (data[an_start + 5] | 32) == b'n'
+                            && (data[an_start + 6] | 32) == b'l'
+                            && (data[an_start + 7] | 32) == b'y' {
+                            result.http_only = true
+                        }
+                    } else if c0 == b's'
+                        && (data[an_start + 1] | 32) == b'a'
+                        && (data[an_start + 2] | 32) == b'm'
+                        && (data[an_start + 3] | 32) == b'e'
+                        && (data[an_start + 4] | 32) == b's'
+                        && (data[an_start + 5] | 32) == b'i'
+                        && (data[an_start + 6] | 32) == b't'
+                        && (data[an_start + 7] | 32) == b'e' {
+                        match aval_end - aval_start {
+                            3 => if (data[aval_start] | 32) == b'l'
+                                && (data[aval_start + 1] | 32) == b'a'
+                                && (data[aval_start + 2] | 32) == b'x' {
+                                result.same_site = Some(Lax)
+                            },
+                            4 => if (data[aval_start] | 32) == b'n'
+                                && (data[aval_start + 1] | 32) == b'o'
+                                && (data[aval_start + 2] | 32) == b'n'
+                                && (data[aval_start + 3] | 32) == b'e' {
+                                result.same_site = Some(SameSiteNone)
+                            },
+                            6 => if (data[aval_start] | 32) == b's'
+                                && (data[aval_start + 1] | 32) == b't'
+                                && (data[aval_start + 2] | 32) == b'r'
+                                && (data[aval_start + 3] | 32) == b'i'
+                                && (data[aval_start + 4] | 32) == b'c'
+                                && (data[aval_start + 5] | 32) == b't' {
+                                result.same_site = Some(Strict)
+                            },
+                            _ => {},
+                        }
+                    }
+                },
+                11 => if (data[an_start] | 32) == b'p'
+                    && (data[an_start + 1] | 32) == b'a'
+                    && (data[an_start + 2] | 32) == b'r'
+                    && (data[an_start + 3] | 32) == b't'
+                    && (data[an_start + 4] | 32) == b'i'
+                    && (data[an_start + 5] | 32) == b't'
+                    && (data[an_start + 6] | 32) == b'i'
+                    && (data[an_start + 7] | 32) == b'o'
+                    && (data[an_start + 8] | 32) == b'n'
+                    && (data[an_start + 9] | 32) == b'e'
+                    && (data[an_start + 10] | 32) == b'd' {
+                    result.partitioned = true
+                },
+                _ => {},
+            }
+        }
         at = if semi < n {
             semi + 1
         } else {
