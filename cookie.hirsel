@@ -1829,6 +1829,7 @@ pub fn write_cookie_pairs(
     }
     let orig_len = list.len(out)
     let orig_started = w.started
+    let mut needed = 0u64
     for i in 0u64 .. count {
         let (name, value) = view pairs[i]
         let nlen = list.len(name)
@@ -1845,14 +1846,12 @@ pub fn write_cookie_pairs(
             check_no_ctl(value)?
             return Error(Invalid(0))
         }
-        let extra: u64 = if w.started {
-            3
-        } else {
-            1
-        }
-        if list.capacity(out) - list.len(out) < nlen + vlen + extra {
-            list.reserve(mut out, nlen + vlen + extra)
-        }
+        needed += nlen + vlen + if i == 0 && !orig_started { 1 } else { 3 }
+    }
+    list.reserve(mut out, needed)
+    for i in 0u64 .. count {
+        let (name, value) = view pairs[i]
+        let nlen = list.len(name)
         if w.started {
             let _ = list.push(mut out, b';')
             let _ = list.push(mut out, b' ')
