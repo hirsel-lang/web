@@ -898,9 +898,20 @@ fn parse_set_cookie_attrs(
         let mut an_start = at
         if an_start < semi {
             let b0 = data[an_start]
-            if b0 == b' ' || (!all_printable && b0 == 9) {
+            if b0 == b' ' {
+                an_start += 1
+                if an_start < semi
+                    && (data[an_start] == b' ' || (!all_printable && data[an_start] == 9)) {
+                    an_start = skip_ows(data, an_start, semi)
+                }
+            } else if !all_printable && b0 == 9 {
                 an_start = skip_ows(data, an_start, semi)
             }
+        }
+        let next = if semi < n {
+            semi + 1
+        } else {
+            n
         }
         let seg_len = semi - an_start
         if seg_len >= 4 {
@@ -922,11 +933,7 @@ fn parse_set_cookie_attrs(
                     } else {
                         None
                     }
-                    at = if semi < n {
-                        semi + 1
-                    } else {
-                        n
-                    }
+                    at = next
                     continue
                 }
                 if seg_len == 11
@@ -941,11 +948,7 @@ fn parse_set_cookie_attrs(
                     && (data[an_start + 9] | 32) == b'e'
                     && (data[an_start + 10] | 32) == b'd' {
                     result.partitioned = true
-                    at = if semi < n {
-                        semi + 1
-                    } else {
-                        n
-                    }
+                    at = next
                     continue
                 }
             } else if c0 == b'd' {
@@ -967,11 +970,7 @@ fn parse_set_cookie_attrs(
                             result.domain = Some(mk_span(start, vhi))
                         }
                     }
-                    at = if semi < n {
-                        semi + 1
-                    } else {
-                        n
-                    }
+                    at = next
                     continue
                 }
             } else if c0 == b'h'
@@ -984,11 +983,7 @@ fn parse_set_cookie_attrs(
                 && (data[an_start + 6] | 32) == b'l'
                 && (data[an_start + 7] | 32) == b'y' {
                 result.http_only = true
-                at = if semi < n {
-                    semi + 1
-                } else {
-                    n
-                }
+                at = next
                 continue
             } else if c0 == b's' {
                 if seg_len == 6
@@ -998,11 +993,7 @@ fn parse_set_cookie_attrs(
                     && (data[an_start + 4] | 32) == b'r'
                     && (data[an_start + 5] | 32) == b'e' {
                     result.secure = true
-                    at = if semi < n {
-                        semi + 1
-                    } else {
-                        n
-                    }
+                    at = next
                     continue
                 }
                 if seg_len > 8
@@ -1037,11 +1028,7 @@ fn parse_set_cookie_attrs(
                         },
                         _ => {},
                     }
-                    at = if semi < n {
-                        semi + 1
-                    } else {
-                        n
-                    }
+                    at = next
                     continue
                 }
             } else if c0 == b'm'
@@ -1057,11 +1044,7 @@ fn parse_set_cookie_attrs(
                 if let Some(seconds) = parse_max_age_saturating(data, mk_span(vlo, vhi)) {
                     result.max_age = Some(seconds)
                 }
-                at = if semi < n {
-                    semi + 1
-                } else {
-                    n
-                }
+                at = next
                 continue
             } else if c0 == b'e'
                 && seg_len > 7
@@ -1076,11 +1059,7 @@ fn parse_set_cookie_attrs(
                 if let Some(stamp) = cookie_date(data, mk_span(vlo, vhi)) {
                     result.expires = Some(stamp)
                 }
-                at = if semi < n {
-                    semi + 1
-                } else {
-                    n
-                }
+                at = next
                 continue
             }
         }
@@ -1236,11 +1215,7 @@ fn parse_set_cookie_attrs(
             },
             _ => {},
         }
-        at = if semi < n {
-            semi + 1
-        } else {
-            n
-        }
+        at = next
     }
     result
 }
