@@ -15,11 +15,11 @@ pub type End: key = Finished | Failed | Left | Slow | Stopped
 
 type Source[S: send]: send {
     state: S,
-    next: fn(mut S) -> Result[Option[Bytes], ()] waits,
+    next: fn(mut S) -> Result[Option[Bytes], ()],
     out: Sender[Result[Option[Bytes], ()]],
 }
 
-fn produce[S: send](take job: Source[S]) waits {
+fn produce[S: send](take job: Source[S]) {
     let Source(state: take held, next, out: take out) = take job
     let mut state = take held
     loop {
@@ -41,7 +41,7 @@ fn after(c: Clock, ms: u64) -> u64 {
     std.clock.deadline_after_ms(host.mono_ns(c), ms)
 }
 
-fn send_all(mut socket: std.upgrade.Socket, c: Clock, data: Bytes, ms: u64) -> Option[End] waits {
+fn send_all(mut socket: std.upgrade.Socket, c: Clock, data: Bytes, ms: u64) -> Option[End] {
     let until = At(c, after(c, ms))
     let mut at = 0u64
     while at < list.len(data) {
@@ -83,7 +83,7 @@ fn send_frame(
     mut line: Line,
     opcode: u8,
     payload: Bytes,
-) -> Option[End] waits {
+) -> Option[End] {
     list.clear(mut line.frame)
     if let Error(
         _,
@@ -93,7 +93,7 @@ fn send_frame(
     send_all(mut socket, line.clock, line.frame, line.write_ms)
 }
 
-fn send_close(mut socket: std.upgrade.Socket, mut line: Line, code: u16) waits {
+fn send_close(mut socket: std.upgrade.Socket, mut line: Line, code: u16) {
     let _ = send_frame(mut socket, mut line, 8, [int.narrow(code >> 8), int.narrow(code & 255)])
 }
 
@@ -104,7 +104,7 @@ fn answer(
     mut line: Line,
     mut decoder: std.websocket.Decoder,
     input: Bytes,
-) -> Option[End] waits {
+) -> Option[End] {
     let mut at = 0u64
     loop {
         match std.websocket.next(mut decoder, input, mut at) {
@@ -137,7 +137,7 @@ fn listen(
     mut line: Line,
     mut decoder: std.websocket.Decoder,
     mut input: Bytes,
-) -> Option[End] waits {
+) -> Option[End] {
     let until = At(line.clock, after(line.clock, 1))
     let mut taken = 0u64
     while taken < INPUT {
@@ -175,7 +175,7 @@ fn relay(
     mut socket: std.upgrade.Socket,
     items: Receiver[Result[Option[Bytes], ()]],
     limits: Limits,
-) -> End waits {
+) -> End {
     let mut line = Line(
         encoder: std.websocket.server_encoder(limits.message_max),
         frame: list.new(),
@@ -235,8 +235,8 @@ pub fn push[S: send](
     limits: Limits,
     source_bytes: u64,
     take state: S,
-    next: fn(mut S) -> Result[Option[Bytes], ()] waits,
-) -> End waits {
+    next: fn(mut S) -> Result[Option[Bytes], ()],
+) -> End {
     let (
         out,
         items,

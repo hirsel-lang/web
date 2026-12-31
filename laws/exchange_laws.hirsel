@@ -29,7 +29,7 @@ type Numbers: send {
 
 // Makes messages up to `last`, then waits for something that never comes, or
 // ends after 200.
-fn next_number(mut s: Numbers) -> Result[Option[Bytes], ()] waits {
+fn next_number(mut s: Numbers) -> Result[Option[Bytes], ()] {
     if s.count == s.last {
         if s.last == 200 {
             return Ok(None)
@@ -42,7 +42,7 @@ fn next_number(mut s: Numbers) -> Result[Option[Bytes], ()] waits {
     Ok(Some(std.http.copy_bytes(string.as_bytes(MESSAGE))))
 }
 
-fn numbers_session(take hand: std.upgrade.Taken, take job: (u64, Work)) waits {
+fn numbers_session(take hand: std.upgrade.Taken, take job: (u64, Work)) {
     let (last, take work) = take job
     let mut started: std.upgrade.Started[()] = result.unwrap(std.upgrade.start(take hand))
     let (_hold, quiet): (Sender[()], Receiver[()]) = channel.new(1)
@@ -125,7 +125,7 @@ fn copy_work(work: Work) -> Work {
     )
 }
 
-fn host_job(take job: Hosting) waits {
+fn host_job(take job: Hosting) {
     let Hosting(listener: take listener, work: take work, stop: take stop) = take job
     let (log, _) = provide.stderr(bytes 0, None)
     let mut listeners: List[Listener] = list.with_capacity(1)
@@ -149,7 +149,7 @@ fn host_job(take job: Hosting) waits {
     let plan: scoped[view] fn() -> std.http.ConnectionPlan[
         (),
         Work,
-    ] = fn() -> std.http.ConnectionPlan[(), Work] {
+    ] nowait = fn() -> std.http.ConnectionPlan[(), Work] {
         std.http.ConnectionPlan(state: (), retire: Some(copy_work(work)))
     }
     result
@@ -185,7 +185,7 @@ type Hosted {
     ended: Receiver[(web_socket.websocket.End, bool)],
 }
 
-fn open_host(n: Net, c: Clock, tasks: Tasks) -> Hosted waits {
+fn open_host(n: Net, c: Clock, tasks: Tasks) -> Hosted {
     let (take listener, address) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
     let (stop, stopped): (Sender[u64], Receiver[u64]) = channel.new(1)
     let (count, made): (Sender[u64], Receiver[u64]) = channel.new(256)
@@ -209,13 +209,13 @@ fn open_host(n: Net, c: Clock, tasks: Tasks) -> Hosted waits {
     Hosted(address, stop: take stop, done: take done, made: take made, ended: take ended)
 }
 
-fn close_host(take server: Hosted, c: Clock) waits {
+fn close_host(take server: Hosted, c: Clock) {
     let Hosted(stop: take stop, done: take done, ..) = take server
     result.unwrap(channel.send(stop, after_ms(c, 1000)))
     result.unwrap(task.join(take done))
 }
 
-fn send_raw(mut client: Client, raw: Bytes) waits {
+fn send_raw(mut client: Client, raw: Bytes) {
     let mut at: u64 = 0
     while at < list.len(raw) {
         at += result
@@ -228,7 +228,7 @@ fn send_raw(mut client: Client, raw: Bytes) waits {
     }
 }
 
-fn exchange(n: Net, c: Clock, address: Addr, request: String) -> Client waits {
+fn exchange(n: Net, c: Clock, address: Addr, request: String) -> Client {
     let until = At(c, after_ms(c, 60000))
     let (take input, take output) = net.split(result.unwrap(host.connect(n, address, until)))
     let mut client = Client(
@@ -249,7 +249,7 @@ fn exchange(n: Net, c: Clock, address: Addr, request: String) -> Client waits {
     take client
 }
 
-fn connect_to(n: Net, c: Clock, server: Hosted, path: String) -> Client waits {
+fn connect_to(n: Net, c: Clock, server: Hosted, path: String) -> Client {
     let client = exchange(
         n,
         c,
@@ -260,7 +260,7 @@ fn connect_to(n: Net, c: Clock, server: Hosted, path: String) -> Client waits {
     take client
 }
 
-fn ends_with(server: Hosted, c: Clock, ms: u64, want: web_socket.websocket.End) waits {
+fn ends_with(server: Hosted, c: Clock, ms: u64, want: web_socket.websocket.End) {
     match channel.receive_until(server.ended, At(c, after_ms(c, ms))) {
         Ok((end, joined)) => assert(end == want && joined),
         Error(_) => fail("the session is still open"),
@@ -275,7 +275,7 @@ fn newest(server: Hosted) -> u64 {
     last
 }
 
-fn slow_sockets(n: Net, c: Clock, tasks: Tasks) waits {
+fn slow_sockets(n: Net, c: Clock, tasks: Tasks) {
     let server = open_host(n, c, tasks)
     for reads in [true, false] {
         let mut client = connect_to(n, c, server, "/many")
@@ -307,7 +307,7 @@ fn slow_sockets(n: Net, c: Clock, tasks: Tasks) waits {
 /// bug: messages pile up in memory behind a client that does not read, or the
 /// source goes on after that client was given up.
 @test
-fn a_slow_websocket_client_holds_back_the_source_and_is_then_cut(tasks: Tasks) waits {
+fn a_slow_websocket_client_holds_back_the_source_and_is_then_cut(tasks: Tasks) {
     simulated(tasks, slow_sockets)
 }
 
@@ -324,7 +324,7 @@ fn without_pings(wire: Bytes) -> Bytes {
     take kept
 }
 
-fn leaving_sockets(n: Net, c: Clock, tasks: Tasks) waits {
+fn leaving_sockets(n: Net, c: Clock, tasks: Tasks) {
     let server = open_host(n, c, tasks)
     // One place, and a source that never says anything.
     for _ in 0u64 .. 4 {
@@ -355,7 +355,7 @@ fn leaving_sockets(n: Net, c: Clock, tasks: Tasks) waits {
 /// bug: the work behind a WebSocket outlives a client that left, or a server
 /// that stopped, and its place is never free again.
 @test
-fn a_websocket_that_closes_ends_the_work_behind_it(tasks: Tasks) waits {
+fn a_websocket_that_closes_ends_the_work_behind_it(tasks: Tasks) {
     simulated(tasks, leaving_sockets)
 }
 
@@ -365,7 +365,7 @@ const SECRET: String = "\r\nAccess-Control-Allow-Credentials: true\r\n"
 
 const ANY: String = "\r\nAccess-Control-Allow-"
 
-fn shares(n: Net, c: Clock, tasks: Tasks) waits {
+fn shares(n: Net, c: Clock, tasks: Tasks) {
     let server = open_host(n, c, tasks)
     let origin = "\r\nOrigin: https://app.example"
     let put = "\r\nAccess-Control-Request-Method: PUT"
@@ -424,6 +424,6 @@ fn shares(n: Net, c: Clock, tasks: Tasks) waits {
 /// bug: a refused origin still gets a permission, a cache mixes up two origins,
 /// or a credentialed answer misses a field that the browser demands.
 @test
-fn cors_answers_reach_the_wire(tasks: Tasks) waits {
+fn cors_answers_reach_the_wire(tasks: Tasks) {
     simulated(tasks, shares)
 }

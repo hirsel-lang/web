@@ -32,7 +32,7 @@ fn events_route(
     _scratch: Region,
     mut _body: std.http.Responder,
     site: Site,
-) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+) -> Result[std.http.Outcome, std.http.HandlerError] {
     match feed.follow(site.events, feed.start_of(req)) {
         Ok(take follower) => Ok(Stream(feed.respond(req, take follower)?)),
         Error(why) => std.http.empty_reply(refusal_status(why), true),
@@ -44,7 +44,7 @@ type Counted: send {
     count: u64,
 }
 
-fn counted_item(mut s: Counted) -> Result[Option[Bytes], ()] waits {
+fn counted_item(mut s: Counted) -> Result[Option[Bytes], ()] {
     if s.count == 200 {
         return Ok(None)
     }
@@ -68,7 +68,7 @@ fn source_route(
         take std.stream.Seed,
         Clock,
         Option[Dir],
-    ) waits = fn(take seed: std.stream.Seed, _c: Clock, _d: Option[Dir]) waits {
+    ) = fn(take seed: std.stream.Seed, _c: Clock, _d: Option[Dir]) {
         std.stream.produce_owned(
             take seed,
             Counted(made: channel.sender(made), count: 0),
@@ -86,7 +86,7 @@ type Job: send {
     stop: Receiver[u64],
 }
 
-fn serve_job(take job: Job) waits {
+fn serve_job(take job: Job) {
     let Job(listener: take listener, clock, tasks, site: take site, stop: take stop) = take job
     let (log, _) = provide.stderr(bytes 0, None)
     let mut listeners: List[Listener] = list.with_capacity(1)
@@ -114,7 +114,7 @@ fn serve_job(take job: Job) waits {
     cfg.write_ms = HOUR_MS
     cfg.heartbeat_ms = HEARTBEAT_MS
     cfg.lease = result.unwrap(std.stream.lease(HOUR_MS))
-    let make: scoped[view] fn() -> Site = fn() -> Site {
+    let make: scoped[view] fn() -> Site nowait = fn() -> Site {
         Site(events: feed.handle(site.events), made: channel.sender(site.made))
     }
     result
@@ -138,7 +138,7 @@ type Server {
     made: Receiver[u64],
 }
 
-fn start(n: Net, c: Clock, tasks: Tasks, events: feed.Feed) -> Server waits {
+fn start(n: Net, c: Clock, tasks: Tasks, events: feed.Feed) -> Server {
     let (take listener, address) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
     let (stop, stopped): (Sender[u64], Receiver[u64]) = channel.new(1)
     let (count, made): (Sender[u64], Receiver[u64]) = channel.new(256)
@@ -158,7 +158,7 @@ fn start(n: Net, c: Clock, tasks: Tasks, events: feed.Feed) -> Server waits {
 }
 
 // Stops the server with one second to finish, and joins it.
-fn halt(take server: Server, c: Clock) waits {
+fn halt(take server: Server, c: Clock) {
     let Server(address: _, stop: take stop, done: take done, made: _) = take server
     let end = after_ms(c, 1000)
     result.unwrap(channel.send(stop, end))
@@ -175,7 +175,7 @@ type Client {
     until: Until,
 }
 
-fn ask(n: Net, c: Clock, server: Server, path: String, id: String) -> Client waits {
+fn ask(n: Net, c: Clock, server: Server, path: String, id: String) -> Client {
     let until = At(c, after_ms(c, 60000))
     let (take input, take output) = net.split(result.unwrap(host.connect(n, server.address, until)))
     let mut from = take input
@@ -207,7 +207,7 @@ fn ask(n: Net, c: Clock, server: Server, path: String, id: String) -> Client wai
 }
 
 // Reads until the body holds `want` bytes.
-fn read_body(mut client: Client, want: u64) waits {
+fn read_body(mut client: Client, want: u64) {
     while list.len(client.wire) < client.body + want {
         let room = client.body + want - list.len(client.wire)
         assert(
@@ -217,7 +217,7 @@ fn read_body(mut client: Client, want: u64) waits {
     }
 }
 
-fn read_all(mut client: Client) waits {
+fn read_all(mut client: Client) {
     loop {
         match host.recv_bounded(mut client.input, mut client.wire, 4096, client.until) {
             Ok(0) => return,
@@ -255,18 +255,18 @@ fn with_feed(tasks: Tasks, first: u64, room: feed.Limits) -> (feed.Feed, Task[()
     (take events, take done)
 }
 
-fn drive(take input: std.sim.world.World) waits {
+fn drive(take input: std.sim.world.World) {
     let mut world = take input
     std.sim.world.run(mut world)
 }
 
-fn wire(take port: Served[NetOp], c: Clock, tasks: Tasks, n: Net) waits {
+fn wire(take port: Served[NetOp], c: Clock, tasks: Tasks, n: Net) {
     let cfg = std.sim.net.Config(queue_bytes: 256, fragment_bytes: 7, latency_ns: 0)
     let mut plan = std.sim.world.plan(1)
     let _ = std.sim.net.serve(tasks, n, std.sim.net.new(cfg), mut plan, c, take port)
 }
 
-fn simulated(tasks: Tasks, law: scoped fn(Net, Clock, Tasks) waits) waits {
+fn simulated(tasks: Tasks, law: scoped fn(Net, Clock, Tasks)) {
     let (take world, c) = std.sim.world.new(1, 0, 0)
     let (n, take port) = provide.net(bytes 65536)
     let driver = task.spawn(tasks, bytes 65536, take world, drive)
@@ -283,7 +283,7 @@ const TWO: String = "19\r\nid: run.2\ndata: second.\n\n\r\n"
 
 const THREE: String = "19\r\nid: run.3\ndata: third..\n\n\r\n"
 
-fn say(events: feed.Feed, text: Bytes) waits {
+fn say(events: feed.Feed, text: Bytes) {
     let _ = result.unwrap(feed.publish(events, None, text))
 }
 
@@ -303,7 +303,7 @@ fn last_seen(seen: Bytes) -> String {
 
 // A client is cut after every byte of the first two events. The third arrives
 // while it is away.
-fn resume_everywhere(n: Net, c: Clock, tasks: Tasks) waits {
+fn resume_everywhere(n: Net, c: Clock, tasks: Tasks) {
     let size = string.byte_len(ONE)
     for cut in 0u64 .. 2 * size + 1 {
         let (take events, take hub) = with_feed(tasks, 1, limits(8))
@@ -335,11 +335,11 @@ fn resume_everywhere(n: Net, c: Clock, tasks: Tasks) waits {
 }
 
 @test
-fn a_client_cut_at_any_byte_resumes_without_gap_or_repeat(tasks: Tasks) waits {
+fn a_client_cut_at_any_byte_resumes_without_gap_or_repeat(tasks: Tasks) {
     simulated(tasks, resume_everywhere)
 }
 
-fn resume_refusals(n: Net, c: Clock, tasks: Tasks) waits {
+fn resume_refusals(n: Net, c: Clock, tasks: Tasks) {
     let (take events, take hub) = with_feed(tasks, 57, limits(2))
     let server = start(n, c, tasks, events)
     for text in ["a", "b", "c"] {
@@ -376,13 +376,13 @@ fn resume_refusals(n: Net, c: Clock, tasks: Tasks) waits {
 }
 
 @test
-fn an_id_the_feed_cannot_continue_is_refused_before_the_head(tasks: Tasks) waits {
+fn an_id_the_feed_cannot_continue_is_refused_before_the_head(tasks: Tasks) {
     simulated(tasks, resume_refusals)
 }
 
 // The slow client takes the head and then nothing. The hub's memory limit has
 // room for the kept events only, so holding more for that client would fail it.
-fn slow_client(n: Net, c: Clock, tasks: Tasks) waits {
+fn slow_client(n: Net, c: Clock, tasks: Tasks) {
     let (take events, take hub) = with_feed(tasks, 1, limits(4))
     let server = start(n, c, tasks, events)
     let mut slow = ask(n, c, server, "/events", "")
@@ -422,7 +422,7 @@ fn slow_client(n: Net, c: Clock, tasks: Tasks) waits {
 }
 
 @test
-fn a_slow_client_is_cut_and_told_instead_of_buffered(tasks: Tasks) waits {
+fn a_slow_client_is_cut_and_told_instead_of_buffered(tasks: Tasks) {
     simulated(tasks, slow_client)
 }
 
@@ -435,7 +435,7 @@ fn made_so_far(server: Server) -> u64 {
 }
 
 // docs/spec/http.md section 2: two credits, returned when an item is written.
-fn slow_source(n: Net, c: Clock, tasks: Tasks) waits {
+fn slow_source(n: Net, c: Clock, tasks: Tasks) {
     let (take events, take hub) = with_feed(tasks, 1, limits(1))
     let server = start(n, c, tasks, events)
     let mut client = ask(n, c, server, "/source", "")
@@ -455,14 +455,14 @@ fn slow_source(n: Net, c: Clock, tasks: Tasks) waits {
 }
 
 @test
-fn a_source_waits_for_its_slow_client(tasks: Tasks) waits {
+fn a_source_waits_for_its_slow_client(tasks: Tasks) {
     simulated(tasks, slow_source)
 }
 
 // Two places. Nothing is published, so only a disconnect can free one. A client
 // that has sent its request may close its sending side and go on reading, so the
 // server learns from the next heartbeat that nobody reads.
-fn leaving_clients(n: Net, c: Clock, tasks: Tasks) waits {
+fn leaving_clients(n: Net, c: Clock, tasks: Tasks) {
     let (take events, take hub) = with_feed(tasks, 1, limits(4))
     let server = start(n, c, tasks, events)
     let stays = ask(n, c, server, "/events", "")
@@ -484,11 +484,11 @@ fn leaving_clients(n: Net, c: Clock, tasks: Tasks) waits {
 }
 
 @test
-fn a_client_that_leaves_ends_the_work_behind_it(tasks: Tasks) waits {
+fn a_client_that_leaves_ends_the_work_behind_it(tasks: Tasks) {
     simulated(tasks, leaving_clients)
 }
 
-fn endings(n: Net, c: Clock, tasks: Tasks) waits {
+fn endings(n: Net, c: Clock, tasks: Tasks) {
     for (ending, tail, later) in [(feed.Failed, "", 502u16), (feed.Complete, "0\r\n\r\n", 204u16)] {
         let (take events, take hub) = with_feed(tasks, 1, limits(8))
         let server = start(n, c, tasks, events)
@@ -516,12 +516,12 @@ fn endings(n: Net, c: Clock, tasks: Tasks) waits {
 }
 
 @test
-fn a_failure_after_the_first_bytes_is_never_a_normal_end(tasks: Tasks) waits {
+fn a_failure_after_the_first_bytes_is_never_a_normal_end(tasks: Tasks) {
     simulated(tasks, endings)
 }
 
 // One stream waits for an event and one is stalled in a write.
-fn stop_and_restart(n: Net, c: Clock, tasks: Tasks) waits {
+fn stop_and_restart(n: Net, c: Clock, tasks: Tasks) {
     let (take events, take hub) = with_feed(tasks, 1, limits(64))
     let server = start(n, c, tasks, events)
     say(events, b"first..")
@@ -547,13 +547,13 @@ fn stop_and_restart(n: Net, c: Clock, tasks: Tasks) waits {
 }
 
 @test
-fn a_stop_ends_open_streams_and_the_next_server_continues_them(tasks: Tasks) waits {
+fn a_stop_ends_open_streams_and_the_next_server_continues_them(tasks: Tasks) {
     simulated(tasks, stop_and_restart)
 }
 
 // The process is gone and with it the hub. The events are published again from
 // the application's own store, or the sequence starts again.
-fn hub_restart(n: Net, c: Clock, tasks: Tasks) waits {
+fn hub_restart(n: Net, c: Clock, tasks: Tasks) {
     for (epoch, status) in [("run", 200u16), ("run-b", 410u16)] {
         let room = limits(8)
         let (take events, take hub) = result.unwrap(feed.open(epoch, 1, room))
@@ -577,13 +577,13 @@ fn hub_restart(n: Net, c: Clock, tasks: Tasks) waits {
 }
 
 @test
-fn a_restarted_feed_continues_its_history_or_says_it_is_lost(tasks: Tasks) waits {
+fn a_restarted_feed_continues_its_history_or_says_it_is_lost(tasks: Tasks) {
     simulated(tasks, hub_restart)
 }
 
 // One hub is cancelled. The other has too little memory and fails while a
 // publisher waits for its answer.
-fn hub_gone(n: Net, c: Clock, tasks: Tasks) waits {
+fn hub_gone(n: Net, c: Clock, tasks: Tasks) {
     for cancelled in [true, false] {
         let room = feed.Limits(events: 8, bytes: 32768, event_max: 16384, followers: 2)
         let (take events, take hub) = result.unwrap(feed.open("run", 1, room))
@@ -618,14 +618,14 @@ fn hub_gone(n: Net, c: Clock, tasks: Tasks) waits {
 }
 
 @test
-fn nobody_waits_for_a_hub_that_is_gone(tasks: Tasks) waits {
+fn nobody_waits_for_a_hub_that_is_gone(tasks: Tasks) {
     simulated(tasks, hub_gone)
 }
 
 // Hand count: "id: run.1" and "data: " with their ends are 17 bytes, the blank
 // line 1. A payload of n line breaks has n + 1 data lines of 7 bytes.
 @test
-fn an_event_over_the_limit_is_refused_and_takes_no_number(tasks: Tasks) waits {
+fn an_event_over_the_limit_is_refused_and_takes_no_number(tasks: Tasks) {
     let (take events, take hub) = with_feed(tasks, 1, limits(2))
     let mut breaks: Bytes = list.new()
     for _ in 0u64 .. 7 {

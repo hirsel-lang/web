@@ -167,7 +167,7 @@ pub fn handle(feed: Feed) -> Feed {
 
 /// Serves the feed until every handle and follower is gone. Keep a handle while
 /// clients may still reconnect: a completed feed goes on answering them.
-pub fn run(take hub: Hub) waits {
+pub fn run(take hub: Hub) {
     let mut h = take hub
     while let Ok(take ask) = channel.receive(h.asks) {
         match ask {
@@ -434,7 +434,7 @@ fn free_slot(mut h: Hub) -> Option[u64] {
 /// clients that reconnect, before this returns. `Encoding(TooLarge)`: the encoded
 /// event is over `event_max`. A refused event takes no number and changes nothing.
 /// `Stopped`: the hub is gone, and the event may or may not have been kept.
-pub fn publish(feed: Feed, name: Option[String], data: Bytes) -> Result[u64, PublishError] waits {
+pub fn publish(feed: Feed, name: Option[String], data: Bytes) -> Result[u64, PublishError] {
     let (
         reply,
         incoming,
@@ -453,14 +453,14 @@ pub fn publish(feed: Feed, name: Option[String], data: Bytes) -> Result[u64, Pub
 /// A complete HTTP body does not tell a client that the feed is complete: a
 /// server that stops, or a stream whose lease ends, closes the body in the same
 /// way. Publish a last event that says so.
-pub fn close(feed: Feed, ending: Ending) -> Result[(), PublishError] waits {
+pub fn close(feed: Feed, ending: Ending) -> Result[(), PublishError] {
     channel.send(feed.inbox, Close(ending)) ?=> |_| Stopped
     Ok(())
 }
 
 /// Takes a place in the feed. Call it before the response head, where a refusal
 /// can still become a status.
-pub fn follow(feed: Feed, from: From) -> Result[Follower, Refusal] waits {
+pub fn follow(feed: Feed, from: From) -> Result[Follower, Refusal] {
     let (
         reply,
         incoming,
@@ -484,7 +484,7 @@ pub fn follow(feed: Feed, from: From) -> Result[Follower, Refusal] waits {
 /// Waits for the client's next event and returns its encoded bytes, or `None`
 /// after a complete feed's last event. `Cut` means the client cannot have the
 /// next event: the feed failed, dropped the event, or is gone.
-pub fn next(mut f: Follower) -> Result[Option[Bytes], Cut] waits {
+pub fn next(mut f: Follower) -> Result[Option[Bytes], Cut] {
     channel.send(f.inbox, Next(f.slot, f.next)) ?=> |_| Cut()
     match channel.receive(f.answers) {
         Ok(Event(take row)) => {
@@ -532,7 +532,7 @@ pub fn respond(
         take std.stream.Seed,
         Clock,
         Option[Dir],
-    ) waits = fn(take seed: std.stream.Seed, _c: Clock, _d: Option[Dir]) waits {
+    ) = fn(take seed: std.stream.Seed, _c: Clock, _d: Option[Dir]) {
         if let Ok(take f) = channel.receive(held) {
             std.stream.produce_owned(take seed, take f, next)
         }
