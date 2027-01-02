@@ -23,7 +23,7 @@ Pure-Hirsel, **zero-authority** web-layer HTTP primitives for Hirsel application
 - `start_of`, `follow`, `next`, `respond` — stream the feed to a client from its `Last-Event-ID`. A client that reconnects gets the next event, without a gap or a repeat, or a refusal (`Lost`) before the response head.
 - A follower holds only its position. A slow client never delays the publisher; when the event it needs has been dropped, its response ends incomplete.
 
-A response that ends normally does **not** mean that the feed is complete. A server that stops, or a stream whose lease ends, closes the body in the same way. Publish a last event that says so, and let clients reconnect until they have seen it:
+A response that ends normally does **not** mean that the feed is complete. An idle stream whose lease ends closes the body in the same way, while a server stop leaves the body incomplete. Publish a last event that says so, and let clients reconnect until they have seen it:
 
 ```hirsel
 feed.publish(events, Some("complete"), b"{}")?

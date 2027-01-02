@@ -450,9 +450,9 @@ pub fn publish(feed: Feed, name: Option[String], data: Bytes) -> Result[u64, Pub
 /// miss, then the ending. Call it with `Failed` when the source of the events
 /// stops early: the hub cannot see that by itself, and clients would wait.
 ///
-/// A complete HTTP body does not tell a client that the feed is complete: a
-/// server that stops, or a stream whose lease ends, closes the body in the same
-/// way. Publish a last event that says so.
+/// A complete HTTP body does not tell a client that the feed is complete: an
+/// idle stream whose lease ends closes the body in the same way, while a server
+/// stop leaves the body incomplete. Publish a last event that says so.
 pub fn close(feed: Feed, ending: Ending) -> Result[(), PublishError] {
     channel.send(feed.inbox, Close(ending)) ?=> |_| Stopped
     Ok(())

@@ -530,7 +530,7 @@ fn stop_and_restart(n: Net, c: Clock, tasks: Tasks) {
     let stalled = ask(n, c, server, "/source", "")
     halt(take server, c)
     read_all(mut waits_on)
-    assert(body(waits_on) == string.as_bytes("\(ONE)0\r\n\r\n"))
+    assert(body(waits_on) == string.as_bytes(ONE))
     drop(take waits_on)
     drop(take stalled)
     say(events, b"second.")
