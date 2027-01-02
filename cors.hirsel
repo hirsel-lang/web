@@ -777,18 +777,19 @@ pub fn evaluate(policy: CorsPolicy, req: Request) -> Result[Decision, CorsError]
     Ok(SimpleAllowed(headers: take headers))
 }
 
-// The field's value. A repeated or non-UTF-8 field reads as empty, which no
-// policy allows.
+// The field's value. A repeated or non-UTF-8 field returns a NUL sentinel,
+// which is neither empty nor a valid origin, method token, or header name, so
+// `evaluate` rejects it with `Invalid*` rather than conflating it with `""`.
 fn single(req: std.http.Request, name: Bytes) -> Option[String] {
     let Some(value) = std.http.field_at(req, name, 0) else {
         return None
     }
     if let Some(_) = std.http.field_at(req, name, 1) {
-        return Some("")
+        return Some("\u{00}")
     }
     match string.view_utf8(value) {
         Some(text) => Some(string.from(text)),
-        None => Some(""),
+        None => Some("\u{00}"),
     }
 }
 

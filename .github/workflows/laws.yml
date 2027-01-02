@@ -79,4 +79,4 @@ jobs:
         hirsel.ai/web@1/sse_laws/sse_encoder_exact_fit_rollback_and_head_defaults
         hirsel.ai/web@1/sse_laws/sse_streaming_chunk_equivalence_and_std_parity
         hirsel.ai/web@1/sse_laws/sse_text_and_bounded_byte_encoders_agree
-      floors: '{". --grant Tasks": 38}'
+      floors: '{". --grant Tasks": 54}'

@@ -51,20 +51,10 @@ pub fn weak_bytes(tag: Bytes) -> Result[ETag, Error] {
     Ok(ETag(weak: true, tag: clone(tag)))
 }
 
-fn skip_ows(data: Bytes, start: u64, end: u64) -> u64 noalloc {
-    let mut i = start
-    while i < end && (data[i] == b' ' || data[i] == 9) {
-        i += 1
-    }
-    i
-}
-
-fn trim_ows_end(data: Bytes, start: u64, end: u64) -> u64 noalloc {
-    let mut hi = end
-    while hi > start && (data[hi - 1] == b' ' || data[hi - 1] == 9) {
-        hi -= 1
-    }
-    hi
+// Advances past leading ASCII OWS within an already right-trimmed slice using `std.http1.trim_ows`.
+fn skip_ows(trimmed: Bytes, start: u64, end: u64) -> u64 noalloc {
+    let rest = std.http1.trim_ows(list.slice(trimmed, start, end))
+    end - list.len(rest)
 }
 
 // Scans one entity-tag starting at `start` (after OWS), returning (ETag, next_index).
@@ -97,12 +87,12 @@ fn scan_etag(data: Bytes, start: u64, end: u64) -> Result[(ETag, u64), Error] {
 /// Parses a single RFC 9110 `entity-tag` (`"abc"` or `W/"abc"`).
 /// Surrounding ASCII OWS is trimmed; trailing garbage or lowercase `w/` fails.
 pub fn parse(input: Bytes) -> Result[ETag, Error] {
-    let end = trim_ows_end(input, 0, list.len(input))
-    let start = skip_ows(input, 0, end)
-    if start >= end {
-        return Error(Invalid(start))
+    let trimmed = std.http1.trim_ows(input)
+    let end = list.len(trimmed)
+    if end == 0 {
+        return Error(Invalid(0))
     }
-    let (tag, next) = scan_etag(input, start, end)?
+    let (tag, next) = scan_etag(trimmed, 0, end)?
     if next != end {
         return Error(Invalid(next))
     }
@@ -158,32 +148,33 @@ pub fn weak_eq(a: ETag, b: ETag) -> bool noalloc {
 /// Parses an RFC 9110 `If-Match` or `If-None-Match` field value (`"*"` or a
 /// comma-separated `#entity-tag` list with at least one valid entity-tag).
 pub fn parse_list(input: Bytes, max_tags: u64) -> Result[TagList, Error] {
-    let end = trim_ows_end(input, 0, list.len(input))
-    let mut at = skip_ows(input, 0, end)
-    if at >= end {
-        return Error(Invalid(at))
+    let trimmed = std.http1.trim_ows(input)
+    let end = list.len(trimmed)
+    if end == 0 {
+        return Error(Invalid(0))
     }
-    if at + 1 == end && input[at] == b'*' {
+    if end == 1 && trimmed[0] == b'*' {
         return Ok(AnyTag)
     }
+    let mut at: u64 = 0
     let mut tags: List[ETag] = list.new()
     while at < end {
-        at = skip_ows(input, at, end)
+        at = skip_ows(trimmed, at, end)
         if at >= end {
             break
         }
-        if input[at] == b',' {
+        if trimmed[at] == b',' {
             at += 1
             continue
         }
         if list.len(tags) == max_tags {
             return Error(TooMany)
         }
-        let (tag, next) = scan_etag(input, at, end)?
+        let (tag, next) = scan_etag(trimmed, at, end)?
         list.push(mut tags, take tag)
-        at = skip_ows(input, next, end)
+        at = skip_ows(trimmed, next, end)
         if at < end {
-            if input[at] != b',' {
+            if trimmed[at] != b',' {
                 return Error(Invalid(at))
             }
             at += 1
@@ -201,22 +192,23 @@ fn matches_tag_list(
     strong: bool,
     max_tags: u64,
 ) -> Result[bool, Error] noalloc {
-    let end = trim_ows_end(header, 0, list.len(header))
-    let mut at = skip_ows(header, 0, end)
-    if at >= end {
-        return Error(Invalid(at))
+    let trimmed = std.http1.trim_ows(header)
+    let end = list.len(trimmed)
+    if end == 0 {
+        return Error(Invalid(0))
     }
-    if at + 1 == end && header[at] == b'*' {
+    if end == 1 && trimmed[0] == b'*' {
         return Ok(current != None)
     }
+    let mut at: u64 = 0
     let mut count: u64 = 0
     let mut matched = false
     while at < end {
-        at = skip_ows(header, at, end)
+        at = skip_ows(trimmed, at, end)
         if at >= end {
             break
         }
-        if header[at] == b',' {
+        if trimmed[at] == b',' {
             at += 1
             continue
         }
@@ -224,17 +216,17 @@ fn matches_tag_list(
             return Error(TooMany)
         }
         let mut is_weak = false
-        if at + 2 <= end && header[at] == b'W' && header[at + 1] == b'/' {
+        if at + 2 <= end && trimmed[at] == b'W' && trimmed[at + 1] == b'/' {
             is_weak = true
             at += 2
         }
-        if at >= end || header[at] != b'"' {
+        if at >= end || trimmed[at] != b'"' {
             return Error(Invalid(at))
         }
         let content_start = at + 1
         at = content_start
-        while at < end && header[at] != b'"' {
-            if !is_etagc(header[at]) {
+        while at < end && trimmed[at] != b'"' {
+            if !is_etagc(trimmed[at]) {
                 return Error(Invalid(at))
             }
             at += 1
@@ -248,14 +240,14 @@ fn matches_tag_list(
         if !matched {
             if let Some(cur) = current {
                 if (!strong || (!is_weak && !cur.weak))
-                    && list.slice(header, content_start, content_end) == cur.tag {
+                    && list.slice(trimmed, content_start, content_end) == cur.tag {
                     matched = true
                 }
             }
         }
-        at = skip_ows(header, next, end)
+        at = skip_ows(trimmed, next, end)
         if at < end {
-            if header[at] != b',' {
+            if trimmed[at] != b',' {
                 return Error(Invalid(at))
             }
             at += 1

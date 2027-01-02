@@ -391,7 +391,15 @@ fn shares(n: Net, c: Clock, tasks: Tasks) {
         ),
         ("OPTIONS\r\nOrigin: https://other.example\(put)", 403, ["\r\nVary: Origin"], [ANY]),
         ("OPTIONS\(origin)\r\nAccess-Control-Request-Method: DELETE", 403, [], [ANY]),
+        ("OPTIONS\(origin)\r\nAccess-Control-Request-Method: ", 403, ["\r\nVary: Origin"], [ANY]),
+        ("OPTIONS\(origin)\(put)\(put)", 400, [], [ANY]),
         ("OPTIONS\(origin)\(put)\r\nAccess-Control-Request-Headers: x-other", 403, [], [ANY]),
+        (
+            "OPTIONS\(origin)\(put)\r\nAccess-Control-Request-Headers: x-other\r\nAccess-Control-Request-Headers: x-other",
+            400,
+            [],
+            [ANY],
+        ),
     ]
     for (asked, status, has, lacks) in rows {
         let cut = option.unwrap_or(string.find(asked, 0, "\r\n"), string.byte_len(asked))

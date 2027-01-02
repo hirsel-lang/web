@@ -26,11 +26,32 @@ pub fn etag_parse_format_and_validation() -> Result[(), String] {
         return Error("empty ETag mismatch")
     }
 
-    // obs-text (%x80-FF) is valid in etagc.
+    // obs-text (%x80-FF) is valid in etagc, while format() rejects non-UTF-8.
     let obs_wire: Bytes = [b'"', b'a', 0x80, 0xff, b'"']
     let obs = etag.parse(obs_wire) ?=> |_| string.from("obs-text ETag failed")
     if etag.format_bytes(obs) != obs_wire {
         return Error("obs-text ETag round-trip mismatch")
+    }
+    match etag.format(obs) {
+        Error(Invalid(0)) => {},
+        Ok(..)
+            | Error(
+                etag.Invalid(..) | etag.TooMany,
+            ) => return Error("non-UTF-8 obs-text format must return Invalid(0)"),
+    }
+    // RFC 9110 etagc boundary bytes: %x21 (!), %x23 (#), %x7E (~), %x80, %xFF valid; %x7F DEL invalid.
+    let boundary_wire: Bytes = [b'"', 0x21, 0x23, 0x7e, 0x80, 0xff, b'"']
+    let boundary = etag.parse(boundary_wire) ?=> |_| string.from("etagc boundary failed")
+    if etag.format_bytes(boundary) != boundary_wire {
+        return Error("etagc boundary round-trip mismatch")
+    }
+    let del_wire: Bytes = [b'"', 0x7f, b'"']
+    match etag.parse(del_wire) {
+        Error(Invalid(_)) => {},
+        Ok(..)
+            | Error(
+                etag.Invalid(..) | etag.TooMany,
+            ) => return Error("DEL byte in ETag must fail to parse"),
     }
 
     // Malformed ETags must be rejected (including lowercase w/, spaces, CTLs, unquoted, trailing).
@@ -168,20 +189,51 @@ pub fn etag_if_match_and_if_none_match() -> Result[(), String] {
         return Error("PUT If-None-Match: * on missing resource must Proceed")
     }
 
-    // Malformed lists and max_tags bound.
-    match etag.parse_list(b",", 16) {
-        Error(Invalid(_)) => {},
-        Ok(..)
-            | Error(
-                etag.Invalid(..) | etag.TooMany,
-            ) => return Error("bare comma list must be rejected"),
+    // Empty list elements, OWS around '*', missing comma, unclosed quote, and max_tags bounds.
+    let Ok(etag.AnyTag) = etag.parse_list(b" \t * \t ", 0) else {
+        return Error("OWS-padded wildcard with max_tags 0 must parse as AnyTag")
     }
-    match etag.parse_list(b"*, \"a\"", 16) {
-        Error(Invalid(_)) => {},
+    let Ok(etag.Tags(parsed_list)) = etag.parse_list(b" , \"a\" , , W/\"b\" , ", 2) else {
+        return Error("RFC 9110 list with empty elements failed to parse")
+    }
+    if list.len(parsed_list) != 2
+        || parsed_list[0].weak
+        || parsed_list[0].tag != b"a"
+        || !parsed_list[1].weak
+        || parsed_list[1].tag != b"b" {
+        return Error("parsed tag list entries mismatch")
+    }
+    // None current against non-wildcard lists and unsafe-method If-None-Match match.
+    let im_none = etag.evaluate_if_match(b"\"A\"", None, 16) ?=> |_| string.from("if-match none")
+    if im_none != PreconditionFailed {
+        return Error("If-Match with missing representation must return PreconditionFailed")
+    }
+    let inm_none = etag.evaluate_if_none_match(b"\"foo\"", None, true, 16)
+        ?=> |_| string.from("inm none")
+    if inm_none != Proceed {
+        return Error("If-None-Match with missing representation must Proceed")
+    }
+    let inm_put_match = etag.evaluate_if_none_match(b"\"foo\"", Some(clone(strong_foo)), false, 16)
+        ?=> |_| string.from("inm put match")
+    if inm_put_match != PreconditionFailed {
+        return Error("PUT If-None-Match matching representation must return PreconditionFailed")
+    }
+    // Malformed lists and max_tags bound.
+    for bad_list in [b"", b" \t ", b",", b" , , ", b"*, \"a\"", b"\"a\" \"b\"", b"\"a\", \"b"] {
+        match etag.parse_list(bad_list, 16) {
+            Error(Invalid(_)) => {},
+            Ok(..)
+                | Error(
+                    etag.Invalid(..) | etag.TooMany,
+                ) => return Error("malformed tag list must be rejected"),
+        }
+    }
+    match etag.parse_list(b"\"a\"", 0) {
+        Error(TooMany) => {},
         Ok(..)
             | Error(
                 etag.Invalid(..) | etag.TooMany,
-            ) => return Error("wildcard mixed with tag must be rejected"),
+            ) => return Error("max_tags 0 must reject a single tag with TooMany"),
     }
     match etag.parse_list(b"\"a\", \"b\", \"c\"", 2) {
         Error(TooMany) => {},
